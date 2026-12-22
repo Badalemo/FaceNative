@@ -1,0 +1,17 @@
+--- a/src/avconference.rs
++++ b/src/avconference.rs
+@@ -3696,5 +3696,6 @@
+ 
+ impl AudioSender {
+-    pub fn send_audio_frame(&mut self, sample: &[u8], timestamp: u32) -> Result<(), PushError> {
++    /// Length-prefixed AAC-ELD access units and a 24 kHz microphone timestamp.
++    pub fn send_aac_eld_frame(&mut self, sample: &[u8], timestamp: u32) -> Result<(), PushError> {
+         
+         let ext = if self.is_u1 {
+@@ -3797,5 +3798,5 @@
+                 extension: self.is_u1,
+                 marker: self.is_first,
+-                payload_type: 108,
++                payload_type: 104,
+                 sequence_number: self.sequence_number,
+                 timestamp,

@@ -1,0 +1,380 @@
+diff --git a/src/facenative_media.rs b/src/facenative_media.rs
+new file mode 100644
+index 0000000..b7072cb
+--- /dev/null
++++ b/src/facenative_media.rs
+@@ -0,0 +1,374 @@
++use openssl::aes::{AesKey, unwrap_key, wrap_key};
++
++// FaceTime sends 32-byte session and media keys. Use OpenSSL's dedicated
++// RFC 3394 API so Android need not resolve the wrap cipher by name.
++pub(crate) fn wrap(key: &[u8; 32], input: &[u8]) -> Option<Vec<u8>> {
++    let mut out = vec![0; 40];
++    if input.len() != 32 { return None; }
++    let key = AesKey::new_encrypt(key).ok()?;
++    (wrap_key(&key, None, &mut out, input).ok()? == 40).then_some(out)
++}
++
++pub(crate) fn unwrap(key: &[u8; 32], input: &[u8]) -> Option<Vec<u8>> {
++    if input.len() != 40 { return None; }
++    let key = AesKey::new_decrypt(key).ok()?;
++    let mut out = vec![0; 32];
++    (unwrap_key(&key, None, &mut out, input).ok()? == 32).then_some(out)
++}
++
++// A relay may omit a participant on one-to-one media. An explicit
++// unrecognized ID or a direct datagram without a peer is never inferred.
++pub(crate) fn media_owner(
++    mapped: Option<i64>, omitted_on_relay: bool, stream_owner: u64,
++    sole_active: Option<u64>, ambiguous: bool,
++) -> Option<i64> {
++    match mapped {
++        Some(id) if id as u64 == stream_owner => Some(id),
++        None if omitted_on_relay && !ambiguous && sole_active == Some(stream_owner) =>
++            Some(stream_owner as i64),
++        _ => None,
++    }
++}
++
++pub(crate) fn control_owner(
++    mapped: Option<i64>, omitted_on_relay: bool, sole_active: Option<u64>,
++) -> Option<i64> {
++    match mapped {
++        Some(id) => Some(id),
++        None if omitted_on_relay => sole_active.map(|id| id as i64),
++        None => None,
++    }
++}
++
++// Count 20 ms / 10 ms units inside a RED audio block without dividing by zero
++// when EVS uses compact or header-full framing instead of length-prefixed units.
++pub(crate) fn red_audio_frame_count(payload_type: u8, block: &[u8]) -> u32 {
++    let mut rest = block;
++    let mut count = 0u32;
++    while let Some((&size, tail)) = rest.split_first() {
++        if size == 0 {
++            count = 0;
++            break;
++        }
++        let Some((_, next)) = tail.split_at_checked(size as usize) else {
++            count = 0;
++            break;
++        };
++        count += 1;
++        rest = next;
++    }
++    if count > 0 && rest.is_empty() && payload_type != 108 {
++        return count;
++    }
++    // For EVS (108), only accept length-prefixed count when every unit is a valid
++    // compact EVS frame size; otherwise treat a non-empty block as 1 frame.
++    if payload_type == 108 && count > 0 && rest.is_empty() {
++        const EVS_SIZES: [usize; 13] = [7, 18, 20, 24, 33, 41, 61, 80, 120, 160, 240, 320, 6];
++        let mut scan = block;
++        let mut all_compact = true;
++        while let Some((&size, tail)) = scan.split_first() {
++            let Some((unit, next)) = tail.split_at_checked(size as usize) else {
++                all_compact = false;
++                break;
++            };
++            if !EVS_SIZES.contains(&unit.len()) || (unit.len() == 7 && unit[0] & 0x80 != 0) {
++                all_compact = false;
++                break;
++            }
++            scan = next;
++        }
++        if all_compact {
++            return count;
++        }
++    }
++    1
++}
++
++/// Extract (general_profile_byte, profile_compatibility_flags, constraint_indicator_flags,
++/// general_level_idc) from a raw HEVC SPS NAL (without Annex-B start code).
++pub(crate) fn hevc_sps_profile_tier_level(sps: &[u8]) -> Option<(u8, u32, u64, u8)> {
++    if sps.len() < 15 || (sps[0] >> 1) & 0x3f != 33 {
++        return None;
++    }
++    // Remove RBSP emulation-prevention bytes (0x00 0x00 0x03 followed by 0x00..=0x03)
++    // after the 2-byte NAL header and 1-byte vps/sub_layer/profile_present header.
++    let mut rbsp = [0u8; 12];
++    let mut out_len = 0usize;
++    let mut zeros = 0u8;
++    for &b in &sps[3..] {
++        if zeros >= 2 && b == 3 {
++            zeros = 0;
++            continue;
++        }
++        rbsp[out_len] = b;
++        out_len += 1;
++        if out_len == rbsp.len() {
++            break;
++        }
++        zeros = if b == 0 { zeros.saturating_add(1) } else { 0 };
++    }
++    if out_len < rbsp.len() {
++        return None;
++    }
++    let flags = rbsp[0];
++    let compat = u32::from_be_bytes([rbsp[1], rbsp[2], rbsp[3], rbsp[4]]);
++    let constraints = u64::from_be_bytes([0, 0, rbsp[5], rbsp[6], rbsp[7], rbsp[8], rbsp[9], rbsp[10]]);
++    let level = rbsp[11];
++    Some((flags, compat, constraints, level))
++}
++
++/// The screen group offers H.264 as payload 126 as well as 123. Both carry the
++/// same packets, so receivers must treat them as one codec.
++pub(crate) fn base_payload(payload: u8) -> u8 {
++    if payload == 126 { 123 } else { payload }
++}
++
++// Detect when a QuickRelay body starts directly with an RTP media packet rather
++// than a 16-byte transition-stream table (flags1 & 0x08 without an explicit count).
++pub(crate) fn looks_like_rtp_media_packet(body: &[u8]) -> bool {
++    if body.len() < 12 {
++        return false;
++    }
++    let v_p_x_cc = body[0];
++    if v_p_x_cc != 0x80 && v_p_x_cc != 0x90 {
++        return false;
++    }
++    let pt = base_payload(body[1] & 0x7f);
++    if !matches!(pt, 100 | 101 | 104 | 107 | 108 | 123) {
++        return false;
++    }
++    if v_p_x_cc == 0x90 {
++        if body.len() < 16 {
++            return false;
++        }
++        let ext_profile = u16::from_be_bytes([body[12], body[13]]);
++        let ext_words = u16::from_be_bytes([body[14], body[15]]) as usize;
++        if !matches!(ext_profile >> 8, 0x82 | 0x8d | 0x8c | 0xbe) {
++            return false;
++        }
++        let header_end = 16usize.saturating_add(ext_words.saturating_mul(4));
++        if header_end >= body.len() {
++            return false;
++        }
++    }
++    true
++}
++
++/// One RTCP packet cut out of a compound datagram.
++#[derive(Debug, PartialEq, Eq)]
++pub(crate) enum RtcpItem<'a> {
++    /// The receiver cannot decode and wants a refresh of this SSRC.
++    PictureLoss(u32),
++    /// Apple application-layer feedback. The generic parser takes format 15 for
++    /// REMB, rejects its media SSRC, and loses every packet after it.
++    AppFeedback { media_ssrc: u32, body: &'a [u8] },
++    Other(&'a [u8]),
++}
++
++pub(crate) fn split_rtcp(mut data: &[u8]) -> Vec<RtcpItem<'_>> {
++    let mut out = Vec::new();
++    while data.len() >= 4 && data[0] >> 6 == 2 {
++        let len = (u16::from_be_bytes([data[2], data[3]]) as usize + 1) * 4;
++        let Some((packet, rest)) = data.split_at_checked(len) else { break };
++        data = rest;
++        let word = |at: usize| packet.get(at..at + 4)
++            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
++        match (packet[1], packet[0] & 0x1f) {
++            (206, 1) => out.extend(word(8).map(RtcpItem::PictureLoss)),
++            (206, 4) => out.extend((12..packet.len()).step_by(8).filter_map(word).map(RtcpItem::PictureLoss)),
++            (206, 15) if word(8).is_some_and(|ssrc| ssrc != 0) =>
++                out.push(RtcpItem::AppFeedback { media_ssrc: word(8).unwrap_or(0), body: &packet[12..] }),
++            _ => out.push(RtcpItem::Other(packet)),
++        }
++    }
++    out
++}
++
++/// One-to-one control messages name a stream group by FourCC; group calls use its index.
++pub fn stream_group_index(id: u32) -> u32 {
++    match &id.to_be_bytes() {
++        b"came" => 1,
++        b"scre" => 3,
++        _ => id,
++    }
++}
++
++pub fn stream_group_fourcc(index: u32) -> u32 {
++    match index {
++        1 => u32::from_be_bytes(*b"came"),
++        3 => u32::from_be_bytes(*b"scre"),
++        _ => index,
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn app_feedback_does_not_hide_the_nack_after_it() {
++        let app = [0x8f, 206, 0, 3, 0, 0, 0, 9, 0, 0, 0, 7, 1, 2, 3, 4];
++        let nack = [0x81, 205, 0, 3, 0, 0, 0, 9, 0, 0, 0, 7, 0, 5, 0, 0];
++        let data = [app, nack].concat();
++        assert_eq!(split_rtcp(&data), vec![
++            RtcpItem::AppFeedback { media_ssrc: 7, body: &[1, 2, 3, 4] },
++            RtcpItem::Other(&nack),
++        ]);
++    }
++
++    #[test]
++    fn refresh_requests_and_real_remb_are_told_apart() {
++        let pli = [0x81, 206, 0, 2, 0, 0, 0, 9, 0, 0, 0, 7];
++        let fir = [0x84, 206, 0, 4, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 8, 1, 0, 0, 0];
++        let remb = [0x8f, 206, 0, 2, 0, 0, 0, 9, 0, 0, 0, 0];
++        assert_eq!(split_rtcp(&pli), vec![RtcpItem::PictureLoss(7)]);
++        assert_eq!(split_rtcp(&fir), vec![RtcpItem::PictureLoss(8)]);
++        assert_eq!(split_rtcp(&remb), vec![RtcpItem::Other(&remb)]);
++    }
++
++    #[test]
++    fn malformed_rtcp_is_dropped_without_panic() {
++        assert!(split_rtcp(&[]).is_empty());
++        assert!(split_rtcp(&[0x8f, 206, 0]).is_empty());
++        assert!(split_rtcp(&[0x8f, 206, 0xff, 0xff, 0, 0]).is_empty());
++        assert!(split_rtcp(&[0x81, 206, 0, 1, 0, 0, 0, 9]).is_empty());
++        assert_eq!(split_rtcp(&[0x8f, 206, 0, 0]), vec![RtcpItem::Other(&[0x8f, 206, 0, 0])]);
++    }
++
++    #[test]
++    fn stream_groups_accept_fourcc_and_index() {
++        assert_eq!(stream_group_index(1667329381), 1); // as sent by an iPhone
++        assert_eq!(stream_group_index(stream_group_fourcc(3)), 3);
++        assert_eq!(stream_group_index(3), 3);
++    }
++
++    #[test]
++    fn standard_key_wrap_round_trip() {
++        // RFC 3394 section 4.6
++        let key: [u8; 32] = std::array::from_fn(|i| i as u8);
++        let mut data: [u8; 32] = std::array::from_fn(|i| (i % 16) as u8);
++        for (i, b) in data[..16].iter_mut().enumerate() { *b = i as u8 * 17; }
++        let mut wrapped = wrap(&key, &data).unwrap();
++        assert_eq!(wrapped, [
++            0x28,0xc9,0xf4,0x04,0xc4,0xb8,0x10,0xf4,0xcb,0xcc,0xb3,0x5c,0xfb,0x87,0xf8,0x26,
++            0x3f,0x57,0x86,0xe2,0xd8,0x0e,0xd3,0x26,0xcb,0xc7,0xf0,0xe7,0x1a,0x99,0xf4,0x3b,
++            0xfb,0x98,0x8b,0x9b,0x7a,0x02,0xdd,0x21,
++        ]);
++        assert_eq!(unwrap(&key, &wrapped).unwrap(), data);
++        wrapped[0] ^= 1;
++        assert!(unwrap(&key, &wrapped).is_none());
++        assert!(unwrap(&key, &wrapped[..12]).is_none());
++        assert!(wrap(&key, &data[..12]).is_none());
++    }
++
++    #[test]
++    fn omitted_relay_id_needs_one_matching_live_stream() {
++        assert_eq!(media_owner(None, true, 7, Some(7), false), Some(7));
++        assert_eq!(media_owner(None, true, 7, None, false), None);
++        assert_eq!(media_owner(None, true, 7, Some(8), false), None);
++        assert_eq!(media_owner(None, true, 7, Some(7), true), None);
++    }
++
++    #[test]
++    fn unknown_or_conflicting_ids_cannot_claim_a_stream() {
++        assert_eq!(media_owner(None, false, 7, Some(7), false), None);
++        assert_eq!(media_owner(Some(9), false, 7, Some(7), false), None);
++        assert_eq!(media_owner(Some(-1), false, u64::MAX, None, false), Some(-1));
++    }
++
++    #[test]
++    fn omitted_relay_control_needs_sole_active_peer() {
++        assert_eq!(control_owner(Some(9), false, Some(7)), Some(9));
++        assert_eq!(control_owner(None, true, Some(7)), Some(7));
++        assert_eq!(control_owner(None, true, None), None);
++        assert_eq!(control_owner(None, false, Some(7)), None);
++    }
++
++    #[test]
++    fn red_audio_frame_count_never_zero_and_handles_evs_and_aac() {
++        let mut compact_evs = vec![0x00u8; 33];
++        compact_evs[0] = 0xff;
++        assert_eq!(red_audio_frame_count(108, &compact_evs), 1);
++
++        let mut bundled_evs = vec![33u8];
++        bundled_evs.extend(std::iter::repeat_n(0x12, 33));
++        bundled_evs.push(33u8);
++        bundled_evs.extend(std::iter::repeat_n(0x34, 33));
++        assert_eq!(red_audio_frame_count(108, &bundled_evs), 2);
++
++        let bundled_aac = [3u8, 1, 2, 3, 2, 4, 5];
++        assert_eq!(red_audio_frame_count(104, &bundled_aac), 2);
++
++        assert_eq!(red_audio_frame_count(108, &[]), 1);
++        assert_eq!(red_audio_frame_count(104, &[]), 1);
++    }
++
++    #[test]
++    fn parses_hevc_sps_profile_tier_level() {
++        // Real iPhone HEVC SPS prefix (Main, Level 4.0 = 120)
++        let iphone_sps = [66u8, 1, 1, 1, 96, 0, 0, 3, 0, 176, 0, 0, 3, 0, 0, 3, 0, 120, 160];
++        assert_eq!(
++            hevc_sps_profile_tier_level(&iphone_sps),
++            Some((1, 0x6000_0000, 0xb000_0000_0000, 120))
++        );
++
++        // Synthetic Level 3.1 (0x5d) Main SPS with emulation-prevention bytes
++        let l31_sps = [66u8, 1, 1, 1, 96, 0, 0, 3, 0, 176, 0, 0, 3, 0, 0, 3, 0, 0x5d, 0xa0];
++        assert_eq!(
++            hevc_sps_profile_tier_level(&l31_sps),
++            Some((1, 0x6000_0000, 0xb000_0000_0000, 0x5d))
++        );
++
++        // Non-SPS (VPS=32) and short slice rejected
++        assert_eq!(hevc_sps_profile_tier_level(&[64u8; 20]), None);
++        assert_eq!(hevc_sps_profile_tier_level(&[66u8; 10]), None);
++    }
++
++    #[test]
++    fn receives_the_alternate_h264_payload_offered_for_screen_sharing() {
++        assert_eq!(base_payload(126), 123);
++        for payload in [20, 100, 101, 104, 108, 123] {
++            assert_eq!(base_payload(payload), payload);
++        }
++        // Marker bit set and clear, with no transition table in front.
++        assert!(looks_like_rtp_media_packet(&[0x80, 126, 0, 1, 0, 0, 0, 0, 1, 2, 3, 4, 0x65]));
++        assert!(looks_like_rtp_media_packet(&[0x80, 0xfe, 0, 1, 0, 0, 0, 0, 1, 2, 3, 4, 0x65]));
++    }
++
++    #[test]
++    fn detects_direct_rtp_media_packets_without_matching_transition_tables() {
++        // Real iPad H.265 IDR/ImageDescription RTP packets from SM-X520 logcat
++        let ipad_pkt1 = [
++            0x90, 0x64, 0xd9, 0xec, 0x00, 0x01, 0xca, 0xee,
++            0xc0, 0xef, 0x5c, 0xdf, 0x82, 0x09, 0x00, 0x02,
++            0x00, 0x15, 0xf4, 0x6c, 0x00, 0x01, 0xcf, 0x20,
++            0x08,
++        ];
++        assert!(looks_like_rtp_media_packet(&ipad_pkt1));
++
++        let ipad_pkt2 = [
++            0x90, 0x64, 0x0e, 0xc6, 0x00, 0x12, 0xf5, 0x13,
++            0xc0, 0xef, 0x5c, 0xdf, 0x82, 0x19, 0x00, 0x02,
++            0x00, 0x04, 0xfe, 0x03, 0x00, 0x12, 0xfa, 0x20,
++            0x6d,
++        ];
++        assert!(looks_like_rtp_media_packet(&ipad_pkt2));
++
++        // Plain RTP v2 without extension (e.g., audio/video)
++        let plain_rtp = [0x80, 104, 0x00, 0x01, 0, 0, 0, 0, 1, 2, 3, 4, 0xaa];
++        assert!(looks_like_rtp_media_packet(&plain_rtp));
++
++        // 16-byte transition-stream table must NOT match
++        let transition_table = [
++            0xc4, 0xc5, 0x0b, 0xaa, 0xfd, 0xaa, 0x60, 0x9a,
++            0x8d, 0x6d, 0x9c, 0x89, 0xa7, 0xb7, 0x46, 0xc4,
++            0x00, 0x10, 0x90, 0x64, 0x00, 0x01, 0x00, 0x02,
++        ];
++        assert!(!looks_like_rtp_media_packet(&transition_table));
++
++        // Truncated extension, unknown payload type, and SFrame must return false
++        assert!(!looks_like_rtp_media_packet(&ipad_pkt1[..24]));
++        assert!(!looks_like_rtp_media_packet(&[0x80, 96, 0, 1, 0, 0, 0, 0, 1, 2, 3, 4, 0xaa]));
++        assert!(!looks_like_rtp_media_packet(&[0x40, 0x0f, 0, 16, 0, 0, 0, 0, 1, 2, 3, 4, 0xaa]));
++    }
++}

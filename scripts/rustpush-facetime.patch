@@ -1,0 +1,41 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -51,5 +51,5 @@
+ pub use util::{NSArrayClass, EntitlementsResponse, EntitlementAuthState, ResourceState, NSDictionaryClass, NSURL, NSArray, ResourceFailure, NSAttributedString, NSString, NSDictionaryTypedCoder, NSNumber, coder_encode_flattened, coder_decode_flattened, StCollapsedValue};
+ pub use ids::user::{IDSUser, register, IDSUserIdentity, IDSNGMIdentity, PrivateDeviceInfo, SupportAlert, SupportAction, ReportMessage};
+-pub use ids::identity_manager::{SendJob, MessageTarget, IdentityManager, KeyCache};
++pub use ids::identity_manager::{SendJob, MessageTarget, IdentityManager, IdentityResource, KeyCache};
+ pub use ids::CertifiedContext;
+ pub use auth::{authenticate_apple, login_apple_delegates, authenticate_phone, authenticate_smsless, AuthPhone, LoginDelegate, CircleClientSession, TokenProvider};
+--- a/src/ids/identity_manager.rs
++++ b/src/ids/identity_manager.rs
+@@ -451,5 +451,8 @@
+     pub async fn get_handles(&self) -> Vec<String> {
+         let users_locked = self.users.read().await;
+-        users_locked.iter().flat_map(|user| user.registration["com.apple.madrid"].handles.clone()).collect::<Vec<String>>()
++        let Some(primary) = self.services.iter().find(|s| s.name == "com.apple.madrid")
++            .or_else(|| self.services.first()) else { return vec![] };
++        users_locked.iter().filter_map(|user| user.registration.get(primary.name))
++            .flat_map(|registration| registration.handles.iter().cloned()).collect()
+     }
+ 
+@@ -493,6 +496,7 @@
+         let users_lock = self.users.read().await;
+         users_lock.iter()
+-            .map(|user| user.registration["com.apple.madrid"].calculate_rereg_time_s().unwrap())
+-            .min().expect("No identities!")
++            .flat_map(|user| self.services.iter().map(move |service| user.registration.get(service.name)))
++            .map(|reg| reg.and_then(|r| r.calculate_rereg_time_s().ok()).unwrap_or(0))
++            .min().unwrap_or(0)
+     }
+ 
+@@ -528,5 +532,8 @@
+     // not a pseudonym
+     pub fn user_by_real_handle<'t>(users: &'t Vec<IDSUser>, handle: &str) -> Result<&'t IDSUser, PushError> {
+-        users.iter().find(|user| user.registration["com.apple.madrid"].handles.contains(&handle.to_string())).ok_or(PushError::HandleNotFound(handle.to_string()))
++        users.iter().find(|user| user.registration.get("com.apple.madrid")
++            .or_else(|| user.registration.get(crate::facetime::FACETIME_SERVICE.name))
++            .is_some_and(|reg| reg.handles.iter().any(|h| h == handle)))
++            .ok_or_else(|| PushError::HandleNotFound(handle.to_string()))
+     }
+ 

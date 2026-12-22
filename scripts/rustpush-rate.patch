@@ -1,0 +1,284 @@
+diff --git a/src/avconference.rs b/src/avconference.rs
+index 6a8764f..6e9c557 100644
+--- a/src/avconference.rs
++++ b/src/avconference.rs
+@@ -722,6 +722,9 @@ enum SSRCState {
+     Valid,
+ }
+ 
++#[path = "facenative_rate.rs"]
++mod facenative_rate;
++
+ const BITRATE_TABLE: &[usize] = &[
+     10, 20, 52, 84, 116, 164, 228, 299, 422, 597,
+     802, 1078, 1450, 1949, 2620, 3522, 4735, 6365,
+@@ -792,6 +795,9 @@ pub struct AVSessionState {
+     u1_failed_rung: Option<(usize, Instant)>,
+     /// The q13 slope of the previous U1 report, in q13 per second, so overuse takes two in a row.
+     u1_previous_q13_slope: Option<f64>,
++    // Feedback sequence and q13, so a replayed measurement is not taken for a second one.
++    u1_previous_q13: Option<(u16, u16)>,
++    u1_sent: facenative_rate::SentRate,
+ }
+ 
+ impl AVSessionState {
+@@ -3688,6 +3694,9 @@ impl VideoSender {
+             } else {
+                 if let Err(e) = self.link.send(&p) {
+                     warn!("Failed to send vidoe packet {e}!");
++                } else if is_data {
++                    // Picture data only: parity follows the link, not what the encoders produce.
++                    facenative_rate::VIDEO_BYTES_SENT.fetch_add(packet.payload.len() as u64, Ordering::Relaxed);
+                 }
+             }
+             
+@@ -3933,6 +3942,8 @@ impl AVSession {
+                 u1_clean_streak: 0,
+                 u1_failed_rung: None,
+                 u1_previous_q13_slope: None,
++                u1_previous_q13: None,
++                u1_sent: Default::default(),
+                 active_participants: HashSet::new(),
+                 current_video_bitrate: BITRATE_TABLE.len() / 2,
+             }),
+@@ -4831,6 +4842,9 @@ impl AVSession {
+                             (sequence.wrapping_sub(origin) as i16 as f64 / 1024.0, q13 as f64)
+                         })
+                         .collect::<Vec<_>>();
++                    let latest_measurement = report.history.iter()
++                        .filter_map(|feedback| Some((feedback.feedback_sequence, feedback.q13_one_way_delay?)))
++                        .last();
+                     let q13_slope = (q13_points.len() >= Q13_SLOPE_MIN_SAMPLES).then(|| {
+                         let count = q13_points.len() as f64;
+                         let mean_x = q13_points.iter().map(|(x, _)| x).sum::<f64>() / count;
+@@ -4931,19 +4945,34 @@ impl AVSession {
+                             2000.. => 1,
+                             _ => 0,
+                         }
+-                    } else if q13_overuse {
+-                        // Early warning only, so a single rung.
+-                        1
+                     } else {
+-                        0
++                        // The slope is an early warning only, so a single rung. A queue that already
++                        // stands for seconds has no slope left, so its level counts on its own.
++                        let tiers = facenative_rate::queue_drop_tiers(latest_measurement, state.u1_previous_q13, q13_slope);
++                        usize::from(q13_overuse)
++                            .max(facenative_rate::limit_delay_drop(BITRATE_TABLE, state.current_video_bitrate, tiers))
+                     };
++                    state.u1_previous_q13 = latest_measurement.or(state.u1_previous_q13);
+                     let drop_tiers = loss_drop_tiers.max(q13_drop_tiers);
++                    let rate_is_suspect = facenative_rate::delay_marks_ceiling(BITRATE_TABLE[state.current_video_bitrate]);
++                    // A growing queue at a low rate keeps the full backoff: the link may really be
++                    // that small, and without it the rate would climb back every few seconds.
++                    let delay_only_drop = loss_drop_tiers == 0 && !sustained_packet_loss
++                        && (rate_is_suspect || !q13_overuse);
++                    state.u1_sent.observe(
++                        duration_since_epoch().as_millis() as u64,
++                        facenative_rate::VIDEO_BYTES_SENT.load(Ordering::Relaxed),
++                    );
++                    let sent_kbps = state.u1_sent.kbps;
++                    let climb_supported = BITRATE_TABLE.get(state.current_video_bitrate + 1)
++                        .is_some_and(|next| facenative_rate::climb_is_supported(*next, sent_kbps));
+ 
+                     // A single clean report means nothing -- the loss signal reads zero repeatedly
+                     // mid-collapse. Only a run of them is evidence the path is actually healthy.
+                     let report_is_clean = loss <= U1_LOSS_IGNORE
+                         && video_samples != 0
+-                        && !q13_rising;
++                        && !q13_rising
++                        && !facenative_rate::queue_is_high(latest_q13);
+                     state.u1_clean_streak = if report_is_clean { state.u1_clean_streak + 1 } else { 0 };
+ 
+                     // A rate that recently failed is not retried until the memory expires. A clean
+@@ -4988,6 +5017,8 @@ impl AVSession {
+                         (0, Some("recent quality change"))
+                     } else if blocked_by_ceiling && state.u1_clean_streak >= U1_CLEAN_STREAK {
+                         (0, Some("at recent failure ceiling"))
++                    } else if wants_upgrade && !climb_supported {
++                        (0, Some("sending less than the target"))
+                     } else if wants_upgrade && !bump_backoff_elapsed {
+                         (0, Some("failed quality bump backoff"))
+                     } else if wants_upgrade {
+@@ -4997,7 +5028,7 @@ impl AVSession {
+                     };
+ 
+                     info!(
+-                        "U1 send rate bucket {bucket} held_for={held_for:?}: rate={}kbps(rung {}) q13 first={first_q13:?} latest={latest_q13} slope={q13_slope_per_sec:?}/s previous={previous_q13_slope_per_sec:?}/s rising={q13_rising} overuse={q13_overuse}, video loss={video_packets_lost}/{video_packets_expected} ({video_loss_fraction:?}) damaged={damaged_video_frames}/{video_samples} sustained={sustained_packet_loss} no_recent_loss={no_recent_packet_loss}, clean_streak={}/{} failed_rung={failed_rung:?} bump_failures={}",
++                        "U1 send rate bucket {bucket} held_for={held_for:?}: rate={}kbps(rung {}) q13 first={first_q13:?} latest={latest_q13} slope={q13_slope_per_sec:?}/s previous={previous_q13_slope_per_sec:?}/s rising={q13_rising} overuse={q13_overuse}, video loss={video_packets_lost}/{video_packets_expected} ({video_loss_fraction:?}) damaged={damaged_video_frames}/{video_samples} sustained={sustained_packet_loss} no_recent_loss={no_recent_packet_loss}, clean_streak={}/{} failed_rung={failed_rung:?} bump_failures={} sent={sent_kbps:?}kbps",
+                         BITRATE_TABLE[state.current_video_bitrate],
+                         state.current_video_bitrate,
+                         state.u1_clean_streak,
+@@ -5012,7 +5043,23 @@ impl AVSession {
+                             state.current_video_bitrate = BITRATE_TABLE.len() - 1;
+                         }
+                         if old_bitrate != state.current_video_bitrate {
+-                            if bucket < 0 {
++                            if bucket < 0 && delay_only_drop {
++                                // Late packets with none lost. That may be the other side's radio, so
++                                // it does not count as a failed bump, and it only marks a ceiling at
++                                // rates high enough to be the likely cause.
++                                // `last_quality_downgrade` stays as it is: it times the backoff after
++                                // real failures, and this must not restart that.
++                                if rate_is_suspect {
++                                    let last_bump = state.last_quality_bump;
++                                    let previous = state.u1_failed_rung
++                                        .filter(|(_, when)| last_bump <= *when && when.elapsed() < U1_CEILING_PROBE_INTERVAL)
++                                        .map(|(rung, _)| rung);
++                                    state.u1_failed_rung = Some((
++                                        previous.map_or(old_bitrate, |rung| rung.max(old_bitrate)),
++                                        Instant::now(),
++                                    ));
++                                }
++                            } else if bucket < 0 {
+                                 if state.last_quality_bump > state.last_quality_downgrade
+                                     && state.last_quality_bump.elapsed() < Duration::from_secs(60)
+                                 {
+diff --git a/src/facenative_rate.rs b/src/facenative_rate.rs
+new file mode 100644
+index 0000000..fb6001b
+--- /dev/null
++++ b/src/facenative_rate.rs
+@@ -0,0 +1,142 @@
++//! Delay and send-rate decisions for one-to-one calls, kept free of session state so the
++//! numbers from real calls can be replayed as tests.
++
++use std::sync::atomic::AtomicU64;
++
++/// Picture bytes handed to the link by every video sender. Only differences are used.
++pub static VIDEO_BYTES_SENT: AtomicU64 = AtomicU64::new(0);
++
++/// Climbing is free up to here even while little is being sent: a still picture says nothing
++/// about the link, and it must not hold the rate at the bottom until something moves.
++const FREE_CLIMB_KBPS: usize = 1949;
++/// Delay alone never cuts below this. It cannot prove that our rate is at fault: the other
++/// side's radio pausing looks the same, and then a lower rate only costs quality.
++const DELAY_FLOOR_KBPS: usize = 802;
++
++/// q13 units: 8192 a second. A healthy call sits near 100, so this is a standing queue.
++const QUEUE_HIGH: u16 = 4000;
++const QUEUE_VERY_HIGH: u16 = 8000;
++/// Falling faster than this means the queue is already emptying.
++const QUEUE_DRAINING_SLOPE: f64 = -500.0;
++
++/// Rungs to drop because packets arrive late, without needing loss. Two reports in a row must
++/// agree, so one late burst is not enough.
++/// Measurements are (feedback sequence, q13): a replayed one repeats its sequence and proves nothing.
++pub fn queue_drop_tiers(latest: Option<(u16, u16)>, previous: Option<(u16, u16)>, slope: Option<f64>) -> usize {
++    let (Some((sequence, latest)), Some((previous_sequence, previous))) = (latest, previous) else { return 0 };
++    if sequence == previous_sequence { return 0 }
++    if slope.is_some_and(|slope| slope <= QUEUE_DRAINING_SLOPE) { return 0 }
++    match latest.min(previous) {
++        QUEUE_VERY_HIGH.. => 2,
++        QUEUE_HIGH.. => 1,
++        _ => 0,
++    }
++}
++
++pub fn queue_is_high(latest: u16) -> bool {
++    latest >= QUEUE_HIGH
++}
++
++/// Limits a cut that only delay asked for, so it stops at the floor.
++pub fn limit_delay_drop(table: &[usize], rung: usize, tiers: usize) -> usize {
++    let floor = table.iter().position(|rate| *rate >= DELAY_FLOOR_KBPS).unwrap_or(0);
++    tiers.min(rung.saturating_sub(floor))
++}
++
++/// Whether a cut that only delay asked for says anything about the rate it happened at.
++pub fn delay_marks_ceiling(rate_kbps: usize) -> bool {
++    rate_kbps > FREE_CLIMB_KBPS
++}
++
++/// Whether what is really being sent supports a step up to `next_kbps`. A target far above the
++/// encoders' output was never tested, and cuts from it change nothing until it is back in range.
++pub fn climb_is_supported(next_kbps: usize, sent_kbps: Option<usize>) -> bool {
++    next_kbps <= FREE_CLIMB_KBPS || sent_kbps.is_some_and(|sent| next_kbps * 2 <= sent * 3)
++}
++
++/// The video rate really sent, over windows long enough to smooth single frames.
++#[derive(Default)]
++pub struct SentRate {
++    mark: Option<(u64, u64)>,
++    pub kbps: Option<usize>,
++}
++
++impl SentRate {
++    const WINDOW_MS: u64 = 2000;
++
++    pub fn observe(&mut self, now_ms: u64, total_bytes: u64) {
++        let Some((then, bytes)) = self.mark else {
++            self.mark = Some((now_ms, total_bytes));
++            return;
++        };
++        let elapsed = now_ms.saturating_sub(then);
++        if elapsed < Self::WINDOW_MS { return }
++        self.kbps = Some((total_bytes.saturating_sub(bytes) * 8 / elapsed) as usize);
++        self.mark = Some((now_ms, total_bytes));
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const TABLE: &[usize] = &[
++        10, 20, 52, 84, 116, 164, 228, 299, 422, 597,
++        802, 1078, 1450, 1949, 2620, 3522, 4735, 6365,
++        8557, 9920,
++    ];
++
++    // Values are from the 2026-12-21 23:30 call.
++    #[test]
++    fn standing_queue_cuts_without_loss() {
++        assert_eq!(queue_drop_tiers(Some((2, 14141)), Some((1, 14141)), None), 2);
++        assert_eq!(queue_drop_tiers(Some((2, 6598)), Some((1, 6100)), Some(-436.0)), 1);
++        assert!(queue_is_high(6598));
++    }
++
++    #[test]
++    fn short_or_draining_delay_does_not_cut() {
++        assert_eq!(queue_drop_tiers(Some((2, 104)), Some((1, 37)), Some(20.0)), 0);
++        assert_eq!(queue_drop_tiers(Some((2, 10252)), Some((1, 975)), Some(5152.0)), 0);
++        assert_eq!(queue_drop_tiers(Some((2, 7804)), Some((1, 9000)), Some(-2458.0)), 0);
++        assert!(!queue_is_high(1228));
++    }
++
++    #[test]
++    fn replayed_measurement_is_not_a_second_one() {
++        assert_eq!(queue_drop_tiers(Some((7, 9023)), Some((7, 9023)), None), 0);
++        assert_eq!(queue_drop_tiers(None, Some((7, 9023)), None), 0);
++        assert_eq!(queue_drop_tiers(Some((7, 9023)), None, None), 0);
++    }
++
++    #[test]
++    fn target_never_runs_away_from_what_is_sent() {
++        assert!(climb_is_supported(4735, Some(3400)));
++        assert!(!climb_is_supported(6365, Some(3800)));
++        assert!(!climb_is_supported(9920, Some(3005)));
++        assert!(!climb_is_supported(2620, None));
++        assert!(climb_is_supported(1949, Some(60)));
++    }
++
++    #[test]
++    fn stall_on_the_other_side_does_not_sink_the_rate() {
++        assert_eq!(limit_delay_drop(TABLE, 11, 2), 1);
++        assert_eq!(limit_delay_drop(TABLE, 10, 2), 0);
++        assert_eq!(limit_delay_drop(TABLE, 5, 1), 0);
++        assert_eq!(limit_delay_drop(TABLE, 16, 2), 2);
++        assert!(!delay_marks_ceiling(1078));
++        assert!(delay_marks_ceiling(3522));
++    }
++
++    #[test]
++    fn sent_rate_uses_whole_windows() {
++        let mut sent = SentRate::default();
++        sent.observe(1_000, 5_000);
++        sent.observe(1_500, 900_000);
++        assert_eq!(sent.kbps, None);
++        sent.observe(3_000, 755_000);
++        assert_eq!(sent.kbps, Some(3000));
++        sent.observe(5_000, 755_000);
++        assert_eq!(sent.kbps, Some(0));
++    }
++}

@@ -1,0 +1,7 @@
+# Patches must stay LF: git apply rejects CRLF copies.
+*.patch -text
+gradlew text eol=lf
+*.bat text eol=crlf
+*.jar binary
+*.bin binary
+*.pcm binary

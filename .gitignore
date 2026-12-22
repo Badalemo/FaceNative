@@ -1,0 +1,29 @@
+# Build outputs
+/rust/target/
+/target-probe/
+/android/.gradle/
+/android/.kotlin/
+/android/build/
+/android/app/build/
+/android/app/src/main/jniLibs/
+/android/local.properties
+*.keystore
+*.jks
+
+# Cloned third-party source (re-cloned via setup script)
+/third_party/rustpush/
+/third_party/evs/
+
+# Runtime secrets / local configs
+*.plist
+*.log
+.DS_Store
+Thumbs.db
+*.dpapi
+*.p12
+*.pem
+*.key
+.env*
+/bridge/run/
+/bridge/bin/
+/bridge/iphone/config.json

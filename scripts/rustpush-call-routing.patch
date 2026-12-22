@@ -1,0 +1,1292 @@
+diff --git a/src/avconference.rs b/src/avconference.rs
+index cf987f2..6a8764f 100644
+--- a/src/avconference.rs
++++ b/src/avconference.rs
+@@ -15,7 +15,7 @@ use crate::{facetime::{FTWireMessage, my_conv_participant}, ids::link::{GlobalLi
+ use std::str::FromStr;
+ use crate::{APSConnection, APSMessage, IdentityManager, MessageTarget, OSConfig, PushError, aps::{APSInterestToken, get_message}, ids::{IDSRecvMessage, identity_manager::{IDSQuickRelaySettings, IDSSendMessage, IdentityResource, Raw}, link::{GlobalLink, GlobalPacket, LinkType}, user::{IDSService, QueryOptions}}, util::{CompactECKey, DebugMutex, DebugRwLock, base64_decode, base64_encode, deflate, duration_since_epoch, ec_deserialize_priv_compact, ec_serialize_priv, encode_hex, inflate, plist_to_bin, proto_deserialize_opt, proto_serialize_opt}};
+ use log::{debug, info, warn, error};
+-use openssl::{bn::BigNumContext, derive::Deriver, ec::{EcGroup, EcKey, EcPoint, PointConversionForm}, hash::MessageDigest, nid::Nid, pkey::{PKey, Private}, sha::sha1, sign::Signer, symm::{Cipher, Crypter, Mode, decrypt, encrypt}};
++use openssl::{bn::BigNumContext, derive::Deriver, ec::{EcGroup, EcKey, EcPoint, PointConversionForm}, hash::MessageDigest, nid::Nid, pkey::{PKey, Private}, sha::sha1, sign::Signer, symm::{Cipher, decrypt, encrypt}};
+ use sha2::Sha256;
+ use aes_gcm::KeyInit;
+ use hkdf::Hkdf;
+@@ -27,6 +27,10 @@ use aes_gcm::{Aes256Gcm, Nonce, aead::{Aead, Payload}};
+ use crate::facetime::facetimep::{ConversationInvitationPreference, ConversationLink, ConversationLinkLifetimeScope, ConversationMember, ConversationMessage, ConversationMessageType, ConversationParticipant, ConversationParticipantDidJoinContext, ConversationReport, EncryptedConversationMessage, Handle, HandleType};
+ use avconferencep::{VcccMessage, VcccMessageAcknowledgment, VcCallInfoBlob, VcMediaNegotiationBlob, VcMediaNegotiationBlobAudioSettings, VcMediaNegotiationBlobBandwidthSettings, VcMediaNegotiationBlobMomentsSettings, VcMediaNegotiationBlobMultiwayAudioStream, VcMediaNegotiationBlobMultiwayVideoStream, VcMediaNegotiationBlobV2, VcMediaNegotiationBlobV2BandwidthSettings, VcMediaNegotiationBlobV2CameraSettingsU1, VcMediaNegotiationBlobV2CodecFeatures, VcMediaNegotiationBlobV2GeneralInfo, VcMediaNegotiationBlobV2MicrophoneSettingsU1, VcMediaNegotiationBlobV2MomentsSettings, VcMediaNegotiationBlobV2SettingsU1, VcMediaNegotiationBlobV2StreamGroup, VcMediaNegotiationBlobV2StreamGroupEncodeDecodeFeatures, VcMediaNegotiationBlobV2StreamGroupPayload, VcMediaNegotiationBlobV2StreamGroupStream, VcMediaNegotiationBlobV2VideoPayload, VcMediaNegotiationBlobVideoPayloadSettings, VcMediaNegotiationBlobVideoRuleCollection, VcMediaNegotiationBlobVideoSettings, VcMediaNegotiationFaceTimeSettings, VcccMessageWrapper};
+ 
++#[path = "facenative_media.rs"]
++pub(crate) mod facenative_media;
++pub use facenative_media::stream_group_fourcc;
++
+ pub mod avconferencep {
+     include!(concat!(env!("OUT_DIR"), "/avconferencep.rs"));
+ }
+@@ -67,8 +71,8 @@ enum AVSessionPayload {
+ }
+ 
+ impl AVSessionPayload {
+-    fn from_id(id: u32) -> Option<Self> {
+-        Some(match id {
++    fn from_id(id: u8) -> Option<Self> {
++        Some(match facenative_media::base_payload(id) {
+             100 => Self::H265,
+             123 => Self::H264,
+             104 => Self::Aac,
+@@ -109,7 +113,7 @@ enum AVSessionCodec {
+ 
+ impl AVSessionCodec {
+     fn from_payload(payload: u8, clock_rate: u32) -> Option<Self> {
+-        Some(match payload {
++        Some(match facenative_media::base_payload(payload) {
+             100 => Self::H265(SampleBuilder::new(
+                 200,          // max_late in sequence numbers
+                 H265Packet::default(),
+@@ -460,6 +464,10 @@ impl ImageDescription {
+             })
+             .collect::<Result<Vec<_>, String>>().unwrap();
+ 
++        let (flags, general_profile_compatibility_box, general_constraint_indicator_flags, general_level_idc) =
++            facenative_media::hevc_sps_profile_tier_level(sps)
++                .unwrap_or((1, 0x6000_0000, 0xb000_0000_0000, 0x78));
++
+         Ok(Self {
+             desc: QTImageDescription {
+                 compressor_type: *b"hvc1",
+@@ -484,10 +492,10 @@ impl ImageDescription {
+             r#type: ImageDescriptionType::H265(HvccDescription {
+                 box_type: *b"hvcC",
+                 configuration_version: 1,
+-                flags: 1,
+-                general_profile_compatibility_box: 0x6000_0000,
+-                general_constraint_indicator_flags: 0xb000_0000_0000,
+-                general_level_idc: 0x78,
++                flags,
++                general_profile_compatibility_box,
++                general_constraint_indicator_flags,
++                general_level_idc,
+                 min_spatial_segmentation_idc: 0xf000,
+                 parallelism_type: 0xfc,
+                 chroma_format: 0xfd,
+@@ -885,6 +893,7 @@ impl AVSessionState {
+                         Some(HashMap::from_iter([
+                             (100, features.h265.enabled.clone()),
+                             (123, features.h264.enabled.clone()),
++                            (126, features.h264.enabled.clone()),
+                         ]))
+                     }).unwrap_or_default(),
+                 group_ssrcs: group.streams.iter().map(|i| i.rtp_ssrc()).collect(),
+@@ -900,6 +909,7 @@ impl AVSessionState {
+     fn decode_key_material(&self, material: &[u8]) -> Result<Vec<u8>, PushError> {
+         let mut ctx = BigNumContext::new()?;
+         let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?;
++        if material.len() != 105 || material[0] != 4 { return Err(PushError::BadMsg); }
+         let point = EcPoint::from_bytes(&group, &material[..65], &mut ctx)?;
+         let key = EcKey::from_public_key(&group, &point)?;
+ 
+@@ -921,8 +931,7 @@ impl AVSessionState {
+         ].concat();
+         hk.expand(&info, &mut key).unwrap();
+ 
+-        let decrypt = decrypt(Cipher::from_nid(Nid::ID_AES256_WRAP).unwrap(), &key, None, &material[65..])?;
+-        Ok(decrypt)
++        facenative_media::unwrap(&key, &material[65..]).ok_or(PushError::BadMsg)
+     }
+ 
+ 
+@@ -1049,23 +1058,15 @@ pub struct QuickRelayPreKey {
+     pub creation_date: f64,
+ }
+ 
+-fn aes_256_wrap_encrypt(key: &[u8], material: &[u8]) -> Result<Vec<u8>, PushError> {
+-    let cipher = Cipher::from_nid(Nid::ID_AES256_WRAP).unwrap();
+-    let mut crypter = Crypter::new(cipher, Mode::Encrypt, key, None)?;
+-
+-    let mut out = vec![0; material.len() + cipher.block_size() + 8];
+-    let count = crypter.update(material, &mut out)?;
+-    let rest = crypter.finalize(&mut out[count..])?;
+-    out.truncate(count + rest);
+-    Ok(out)
+-}
+-
+ impl QuickRelayPreKey {
+     fn encrypt_key_material(&self, material: &[u8]) -> Result<Vec<u8>, PushError> {
+         let mut ctx = BigNumContext::new()?;
+         let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?;
+         let ephemeral = EcKey::generate(&group)?;
+ 
++        if self.public_prekey.as_ref().len() != 65 || self.public_prekey.as_ref()[0] != 4 {
++            return Err(PushError::BadMsg);
++        }
+         let point = EcPoint::from_bytes(&group, self.public_prekey.as_ref(), &mut ctx)?;
+         let key = EcKey::from_public_key(&group, &point)?;
+ 
+@@ -1086,7 +1087,7 @@ impl QuickRelayPreKey {
+         ].concat();
+         hk.expand(&info, &mut key).unwrap();
+ 
+-        let body = aes_256_wrap_encrypt(&key, material)?;
++        let body = facenative_media::wrap(&key, material).ok_or(PushError::BadMsg)?;
+         Ok([
+             public_key,
+             body
+@@ -1345,7 +1346,7 @@ impl RecvStatTracker {
+                 ..ProbeState::new(&recv, &header, (mul, div))
+             });
+         }
+-        let payload = AVSessionPayload::from_id(header.payload_type as u32).unwrap();
++        let payload = AVSessionPayload::from_id(header.payload_type).unwrap();
+ 
+         let result = if !header.extensions.is_empty() {
+             let mut record_index = self.stats.records.read().unwrap();
+@@ -1597,6 +1598,9 @@ impl IncomingFrameHandler {
+         let mut ssrc_map: HashMap<u32, AVSessionSSRC> = HashMap::new();
+         let mut master_ssrc_map: HashMap<u32, (u32 /* 'stream-specific' SSRC (u1 SSRC) */, bool /* is group */)> = HashMap::new();
+         let mut ssrc_state: HashMap<(u32, Option<[u8; 2]>), SSRCState> = HashMap::new();
++        let mut active_peers = HashSet::new();
++        let mut owners = HashMap::new();
++        let mut ambiguous = HashSet::new();
+         let mut ssrc_seq: HashMap<u32, u16> = HashMap::new();
+         let mut rtcp_sender: HashMap<u32, u32> = HashMap::new();
+         // ssrc to probe_id to probe state
+@@ -1609,6 +1613,11 @@ impl IncomingFrameHandler {
+                     IncomingFrameCommand::Keys(keys) => {
+                         let mut packets_process = vec![];
+                         for (id, mut ssrc) in keys {
++                            for alias in std::iter::once(&id).chain(ssrc.group_ssrcs.iter()) {
++                                if owners.insert(*alias, ssrc.id.participant).is_some_and(|old| old != ssrc.id.participant) {
++                                    ambiguous.insert(*alias);
++                                }
++                            }
+                             // Waiting for config
+                             for key in ssrc.mkms.iter().map(|i| {
+                                 let mki: [u8; 2] = i.mki[..2].try_into().unwrap();
+@@ -1639,6 +1648,7 @@ impl IncomingFrameHandler {
+                         packets_process
+                     },
+                     IncomingFrameCommand::ParticipantStateNotEmpty(participant, state) => {
++                        if state { active_peers.insert(participant); } else { active_peers.remove(&participant); }
+                         for ssrc in ssrc_map.values_mut() {
+                             if ssrc.id.participant != participant { continue }
+                             if !state {
+@@ -1655,16 +1665,15 @@ impl IncomingFrameHandler {
+                     info!("Media probe state {:?}", stat_tracker.probe_states);
+                 }
+                 for (header, recv) in packets {
+-                    let Some(payload) = AVSessionPayload::from_id(header.payload_type as u32) else {
++                    let Some(payload) = AVSessionPayload::from_id(header.payload_type) else {
+                         warn!("No payload entry for {}", header.payload_type);
+                         continue
+                     };
+-                    let Some(participant) = recv.participant else {
+-                        warn!("No participant; dropping entry!!");
+-                        continue
+-                    };
+-
+                     let ssrc = master_ssrc_map.get(&header.ssrc);
++                    let omitted = recv.omitted_relay_participant();
++                    if recv.participant.is_none() && (!omitted || ssrc.is_none()) {
++                        continue;
++                    }
+                     let mki: Option<[u8; 2]> = if let Some(&(_ssrc, is_group)) = ssrc {
+                         Some(if is_group {
+                             recv.data[recv.data.len() - 6..recv.data.len() - 6 + 2].try_into().unwrap()
+@@ -1697,18 +1706,25 @@ impl IncomingFrameHandler {
+                     };
+ 
+                     if !ssrc.participant_active { continue }
++                    let sole_active = if active_peers.len() == 1 {
++                        active_peers.iter().copied().next()
++                    } else { None };
++                    let Some(participant) = facenative_media::media_owner(
++                        recv.participant, omitted, ssrc.id.participant, sole_active,
++                        ambiguous.contains(&header.ssrc),
++                    ) else { continue };
+ 
+                     // info!("Header {:?} {} {}", header, recv.packet_id, duration_since_epoch().as_secs_f64());
+                     let tracked_packets = if let Some(prev_seq) = ssrc_seq.get_mut(&header.ssrc) {
+                         let jump = header.sequence_number.wrapping_sub(*prev_seq);
+                         if jump > 1 && jump < 256 {
+                             // we dropped packets
+                             let nack: BytesMut = TransportLayerNack {
+                                 sender_ssrc: *rtcp_sender.entry(header.ssrc).or_insert_with(|| rand::random()),
+                                 media_ssrc: header.ssrc,
+-                                nacks: range_to_pair(*prev_seq + 1, jump - 1)
++                                nacks: range_to_pair(prev_seq.wrapping_add(1), jump - 1)
+                             }.marshal().unwrap();
+-                            warn!("Sending NACK for {} packets at {}, idx {:?} {}", jump - 1, *prev_seq + 1, header, encode_hex(&recv.data));
++                            warn!("Sending NACK for {} packets at {}, idx {:?} {}", jump - 1, prev_seq.wrapping_add(1), header, encode_hex(&recv.data));
+                             if let Err(e) = control.try_send(AVInternalMessage::RtcpOutgoing(participant, nack)) {
+                                 warn!("Failed to queue nack {e}");
+                             }
+@@ -1797,7 +1813,7 @@ impl IncomingFrameHandler {
+                             if header.timestamp != unmarshalled.header.timestamp {
+                                 let packets_per_second = if header.payload_type == 101 { 100 /* 10ms packet */ } else { 50 /* 20ms packet */ };
+                                 let ticks_per_packet = ssrc.id.clock_rate() / packets_per_second;
+-                                let packet_time_len = AudioParser(&bytes[..len]).count() as u32 * ticks_per_packet;
++                                let packet_time_len = facenative_media::red_audio_frame_count(header.payload_type, &bytes[..len]) * ticks_per_packet;
+                                 let timestamp_delta = unmarshalled.header.timestamp.wrapping_sub(header.timestamp);
+                                 let seq_delta = ((timestamp_delta + (packet_time_len / 2)) / packet_time_len).max(1) as u16;
+                                 header.sequence_number = header.sequence_number.wrapping_sub(seq_delta);
+@@ -1851,6 +1867,7 @@ impl IncomingFrameHandler {
+                             continue
+                         };
+                         if !ssrc.codec.as_ref().is_some_and(|i| i.payload_type == channel_type) {
++                            info!("Receiving stream {} payload {payload_type} as {channel_type:?}", ssrc.id.stream_index);
+                             ssrc.codec = Some(FTQualityZipper {
+                                 payload_type: channel_type,
+                                 ..Default::default()
+@@ -2008,7 +2025,7 @@ impl IncomingFrameHandler {
+                 }
+             };
+             
+-            let Some(payload) = AVSessionPayload::from_id(header.payload_type as u32) else {
++            let Some(payload) = AVSessionPayload::from_id(header.payload_type) else {
+                 warn!("No payload entry for {}", header.payload_type);
+                 return
+             };
+@@ -2239,9 +2256,9 @@ impl ParticipantEncryptionState {
+             Nonce::from_slice(&header.nonce), 
+             Payload { msg: &body[..], aad: &aad }).map_err(|_| PushError::AESGCMError)?;
+ 
+-        info!("EVENT: Got decrypted avc!! {}", encode_hex(&decrypted));
++        info!("Received media configuration");
+ 
+-        let participant = ConversationParticipant::decode(&decrypted[..]).unwrap();
++        let participant = ConversationParticipant::decode(&decrypted[..])?;
+ 
+         self.avc_encrypted = None;
+         Ok(Some(participant.avc_data))
+@@ -3439,6 +3456,10 @@ pub struct VideoSender {
+     height: u16,
+ }
+ 
++// About 25 Mbps: a typical 20 KB frame leaves in 6 ms, well inside its frame interval.
++const SCREEN_BURST_PACKETS: usize = 6;
++const SCREEN_BURST_GAP: Duration = Duration::from_millis(2);
++
+ impl VideoSender {
+     pub fn send_video_frame(&mut self, frame: Vec<ChannelFrame>, timestamp: u32) -> Result<(), PushError> {
+         let mut nal = vec![];
+@@ -3456,7 +3477,7 @@ impl VideoSender {
+                             self.enabled_features.add_footer(&mut nal, HashMap::from_iter([
+                                 // ("RVRA1", build_rvra1(self.width, self.height).to_vec()),
+                                 ("CH1", vec![0x00, 0x00]),
+-                                ("CR", vec![0x65, 0x43, 0x00, 0x00]),
++                                ("CR", vec![0x00, 0x00, 0x00, 0x00]),
+                                 ("FA", vec![0x3e, 0x3e, 0xc0, 0xc0]),
+ 
+                                 ("SW", build_sw(0, 0, self.width, self.height)),
+@@ -3553,7 +3574,7 @@ impl VideoSender {
+             for (chunk_idx, group) in balanced_chunks(payloads_copy, 8 / symbols_per_packet as usize).enumerate() {
+                 let start = 8 - group.len() as u8 * symbols_per_packet;
+                 let mut fec = FECData::new(symbols_per_packet, start, self.sequence_number);
+-                let parity_packets: u8 = match payloads.len() {
++                let parity_packets: u8 = match group.len() {
+                     ..6 => 1,
+                     6.. => 2,
+                 };
+@@ -3606,6 +3627,10 @@ impl VideoSender {
+         }
+ 
+         for (idx, payload) in payloads.into_iter().enumerate() {
++            // A whole screen frame in one burst queues in front of the call's audio and camera.
++            if self.group == 3 && idx > 0 && idx % SCREEN_BURST_PACKETS == 0 {
++                std::thread::sleep(SCREEN_BURST_GAP);
++            }
+             // info!("SEnding video payload {}", encode_hex(&payload));
+ 
+             let is_data = !payload.0.as_ref().is_some_and(|i| !i.is_data);
+@@ -3623,7 +3648,7 @@ impl VideoSender {
+                     extension: true,
+                     marker: idx == payloads_len - 1,
+                     payload_type: 100,
+-                    sequence_number: self.sequence_number - if !is_data { 1 /* we already incremented, undo that. */ } else { 0 },
++                    sequence_number: self.sequence_number.wrapping_sub(if !is_data { 1 /* we already incremented, undo that. */ } else { 0 }),
+                     timestamp,
+                     ssrc: self.ssrc,
+                     csrc: vec![],
+@@ -4001,13 +4026,11 @@ impl AVSession {
+                             session.frame_handler.stats.timing_targets.write().unwrap().retain(|a, _| set.contains(a));
+                             lock.active_participants = set.clone();
+                             let _ = session.control_sender.try_send(AVControlCommand::ActiveParticipants(set.clone()));
+-                            if !set.is_empty() {
+-                                for removed in old_participants.difference(&set) {
+-                                    session.frame_handler.participant_state(*removed, false);
+-                                }
+-                                for added in set.difference(&old_participants) {
+-                                    session.frame_handler.participant_state(*added, true);
+-                                }
++                            for removed in old_participants.difference(&set) {
++                                session.frame_handler.participant_state(*removed, false);
++                            }
++                            for added in set.difference(&old_participants) {
++                                session.frame_handler.participant_state(*added, true);
+                             }
+                         }
+                         drop(lock);
+@@ -4145,8 +4168,21 @@ impl AVSession {
+         Ok(())
+     }
+ 
+-    pub async fn create_audio_sender(&self, group: u32, stream: Option<u32>, extra_streams: &[u32]) -> AudioSender {
++    pub async fn has_participants(&self) -> bool {
++        !self.state.lock().await.active_participants.is_empty()
++    }
++
++    pub async fn routing(&self) -> (HashSet<u64>, Option<HashMap<u32, Vec<u32>>>) {
+         let state = self.state.lock().await;
++        (state.active_participants.clone(),
++            (!self.u1.load(Ordering::Relaxed)).then(|| state.active_streams.clone()))
++    }
++
++    pub async fn create_audio_sender(&self, group: u32, stream: Option<u32>, extra_streams: &[u32], expected: &HashSet<u64>) -> Option<AudioSender> {
++        let state = self.state.lock().await;
++        if expected != &state.active_participants || expected.is_empty()
++            || stream.is_none() != self.u1.load(Ordering::Relaxed)
++            || (stream.is_none() && expected.len() != 1) { return None; }
+ 
+         let group_config = self.av_config.stream_groups.get(&group).expect("Group not found!");
+         
+@@ -4159,7 +4195,7 @@ impl AVSession {
+         let audio_key = state.my_mkm.get_key(ssrc);
+ 
+         let mut buffer = self.ssrc_packet_buffer.lock().unwrap();
+-        AudioSender {
++        Some(AudioSender {
+             context: Context::new(
+                 &audio_key[..16], 
+                 &audio_key[16..], 
+@@ -4182,11 +4218,14 @@ impl AVSession {
+ 
+             is_u1: group_stream.is_none(),
+             last_worst: (0, 0),
+-        }
++        })
+     }
+ 
+-    pub async fn create_video_sender(&self, group: u32, stream: Option<u32>, extra_streams: &[u32], width: u16, height: u16) -> VideoSender {
++    pub async fn create_video_sender(&self, group: u32, stream: Option<u32>, extra_streams: &[u32], width: u16, height: u16, expected: &HashSet<u64>) -> Option<VideoSender> {
+         let state = self.state.lock().await;
++        if expected != &state.active_participants || expected.is_empty()
++            || stream.is_none() != self.u1.load(Ordering::Relaxed)
++            || (stream.is_none() && expected.len() != 1) { return None; }
+ 
+         let group_config = self.av_config.stream_groups.get(&group).expect("Group not found!");
+         
+@@ -4217,7 +4256,7 @@ impl AVSession {
+                 })
+                 .unwrap_or((1532, 990, 0 /* is this supposed to be 1? or zero? */, 0));
+         
+-        VideoSender {
++        Some(VideoSender {
+             hevc: Default::default(), 
+             context: Context::new(
+                 &video_key[..16], 
+@@ -4251,7 +4290,7 @@ impl AVSession {
+ 
+             width,
+             height,
+-        }
++        })
+     }
+ 
+     pub async fn import_avc(&self, p: u64, avc_data: &[u8]) -> Result<(), PushError> {
+@@ -4422,7 +4461,7 @@ impl AVSession {
+     }
+ 
+     pub async fn handle_prekey(&self, owner_id: u64, item: QuickRelayPreKey) -> Result<(), PushError> {
+-        info!("heasdfasfre b {:?}", encode_hex(item.public_prekey.as_ref()));
++        info!("Received participant setup");
+         let mut state = self.state.lock().await;
+         let participant = state.encryption_states.entry(owner_id).or_default();
+         participant.prekey = Some(item);
+@@ -4460,7 +4499,7 @@ impl AVSession {
+             warn!("Ignoring duplicate MKM!");
+             return Ok(())
+         }
+-        info!("Adding mkm {item:?}");
++        info!("Adding mkm");
+         // register current, next, and next after that. We still get them over the network, they can just take a sec.
+         // this is so we don't have to buffer packets in the meantime.
+         for mat in item.iter(&self.session_id).take(3) {
+@@ -4577,10 +4616,34 @@ impl AVSession {
+         self.send_raw_control_message(to_participant, &wrapper.encode_to_vec(), Some(next_transaction)).await
+     }
+ 
++    fn refresh_requested(&self, ssrc: u32) {
++        let Some(group) = self.av_config.stream_groups.iter()
++            .find(|(_, g)| g.u1_ssrc == ssrc || g.streams.values().any(|s| s.rtp_ssrc() == ssrc))
++            .map(|(id, _)| *id) else { return };
++        info!("Peer asked for a refresh of {ssrc} (group {group})");
++        let _ = self.control_sender.try_send(AVControlCommand::AVControl {
++            participant: 0,
++            data: VCControlData::GenerateKeyFrame(VCGenerateKeyFrame {
++                stream_id: 0, stream_group_id: group, fir_type: 1,
++            }),
++        });
++    }
++
+     async fn handle_control(&self, recv: AVInternalMessage) -> Result<(), PushError> {
+         match recv {
+             AVInternalMessage::Rtcp(rtcp) => {
+-                let rtcp_packet = rtc_rtcp::packet::unmarshal(&mut &rtcp.data[..])?;
++                let mut rtcp_packet = vec![];
++                for item in facenative_media::split_rtcp(&rtcp.data) {
++                    match item {
++                        facenative_media::RtcpItem::PictureLoss(ssrc) => self.refresh_requested(ssrc),
++                        facenative_media::RtcpItem::AppFeedback { media_ssrc, body } =>
++                            debug!("App feedback for {media_ssrc}: {}", encode_hex(body)),
++                        facenative_media::RtcpItem::Other(mut raw) => match rtc_rtcp::packet::unmarshal(&mut raw) {
++                            Ok(packets) => rtcp_packet.extend(packets),
++                            Err(e) => debug!("Skipped RTCP packet: {e}"),
++                        },
++                    }
++                }
+                 for packet in rtcp_packet {
+                     info!("Got RTCP packet {:?} {:?}", rtcp.link, packet);
+                     if let Some(nack) = packet.as_any().downcast_ref::<TransportLayerNack>() {
+@@ -4600,7 +4663,16 @@ impl AVSession {
+             AVInternalMessage::SFrame(sframe) => {
+                 let lock = self.state.lock().await;
+ 
+-                let Some(id) = sframe.participant else {
++                let sole_active = if lock.active_participants.len() == 1 {
++                    lock.active_participants.iter().copied().next()
++                } else {
++                    None
++                };
++                let Some(id) = facenative_media::control_owner(
++                    sframe.participant,
++                    sframe.omitted_relay_participant(),
++                    sole_active,
++                ) else {
+                     warn!("Dropping control message from unkown participant ID!");
+                     return Ok(())
+                 };
+@@ -4684,7 +4756,10 @@ impl AVSession {
+                                     drop(state);
+                                     self.set_u1(enabled).await?;
+                                 }
+-                                _ => {
++                                mut item => {
++                                    if let VCControlData::GenerateKeyFrame(req) = &mut item {
++                                        req.stream_group_id = facenative_media::stream_group_index(req.stream_group_id);
++                                    }
+                                     let _ = self.control_sender.try_send(AVControlCommand::AVControl {
+                                         participant: id,
+                                         data: item
+@@ -5414,7 +5489,7 @@ pub enum ChannelType {
+ 
+ impl ChannelType {
+     fn from_payload(payload: u8) -> Option<Self> {
+-        Some(match payload {
++        Some(match facenative_media::base_payload(payload) {
+             100 => Self::H265,
+             123 => Self::H264,
+             104 => Self::Aac,
+@@ -5987,12 +6062,11 @@ impl AVConfig {
+         };
+         media.stream_groups.extend(self.stream_groups.iter().map(|i| i.1.config()));
+ 
+-        // video streams SSRC out of sync here.
+         let mediav1 = VcMediaNegotiationBlob {
+             allow_dynamic_max_bitrate: Some(true),
+             allows_contents_change_with_aspect_preservation: Some(true),
+             audio_settings: Some(VcMediaNegotiationBlobAudioSettings {
+-                rtp_ssrc: Some(4834782),
++                rtp_ssrc: Some(audio_group.u1_ssrc),
+                 audio_unit_model: Some(67072),
+                 support_flags: Some(1),
+                 payload_flags: Some(3711),
+@@ -6000,7 +6074,7 @@ impl AVConfig {
+                 use_sbr: Some(true),
+             }),
+             video_settings: Some(VcMediaNegotiationBlobVideoSettings {
+-                rtp_ssrc: Some(4834783),
++                rtp_ssrc: Some(video_group.u1_ssrc),
+                 allow_rtcpfb: Some(false),
+                 video_payload_collections: vec![
+                     VcMediaNegotiationBlobVideoPayloadSettings {
+--- a/src/facetime.rs
++++ b/src/facetime.rs
+@@ -14,11 +14,14 @@ use serde::{Deserialize, Serialize};
+ use sha2::Sha256;
+ use uuid::Uuid;
+ use aes_gcm::KeyInit;
+-use crate::{avconference::{AVConfig, AVSession, IncomingFrameHandler, QuickRelayMkmMaterial, QuickRelayPreKey, QuickRelaySkmMaterial}, facetime::facetimep::{ConversationActivity, ConversationActivityContext, ConversationActivityMetadata, ConversationActivitySceneAssociationBehavior, ConversationActivitySession}, ids::link::{GlobalLinkChange, GlobalLinkOutgoingPacket, QuickRelayAllocationsResponse, qrp::{self, IdsqrProtoMaterial}}, util::{bin_deserialize, bin_serialize, decode_hex}};
++use crate::{avconference::{AVConfig, AVSession, IncomingFrameHandler, QuickRelayMkmMaterial, QuickRelayPreKey, QuickRelaySkmMaterial}, facetime::facetimep::ConversationActivitySession, ids::link::{GlobalLinkChange, GlobalLinkOutgoingPacket, QuickRelayAllocationsResponse, qrp::{self, IdsqrProtoMaterial}}, util::{bin_deserialize, bin_serialize, decode_hex}};
+ use crate::{APSConnection, APSMessage, IdentityManager, MessageTarget, OSConfig, PushError, aps::{APSInterestToken, get_message}, ids::{IDSRecvMessage, identity_manager::{IDSQuickRelaySettings, IDSSendMessage, IdentityResource, Raw}, link::{GlobalLink, GlobalPacket, LinkType}, user::{IDSService, QueryOptions}}, util::{CompactECKey, DebugMutex, DebugRwLock, base64_decode, base64_encode, deflate, duration_since_epoch, ec_deserialize_priv_compact, ec_serialize_priv, encode_hex, inflate, plist_to_bin, proto_deserialize_opt, proto_serialize_opt}};
+ 
+ // static HAS_JOINED: AtomicBool = AtomicBool::new(false);
+ 
++#[path = "facenative_shareplay.rs"]
++pub mod facenative_shareplay;
++
+ pub mod facetimep {
+     include!(concat!(env!("OUT_DIR"), "/facetimep.rs"));
+ }
+@@ -112,6 +115,10 @@ impl FTLink {
+ 
+ #[derive(Serialize, Deserialize, Default, Clone)]
+ pub struct FTParticipant {
++    // An invitation can arrive before the local AV session exists. Never persist
++    // its setup message or transfer it to a different device allocation.
++    #[serde(skip)]
++    pub pending_setup: Option<(Vec<u8>, QuickRelayPreKey)>,
+     pub token: Option<String>,
+     pub handle: String,
+     pub participant_id: u64,
+@@ -184,6 +191,8 @@ pub struct FTSession {
+     // also represents ringing from other (our) devices
+     #[serde(skip)]
+     pub is_ringing_inaccurate: bool,
++    #[serde(skip)]
++    pub snapshot_ms: Option<u64>,
+     pub mode: Option<FTMode>,
+     #[serde(default = "default_enabled")]
+     pub is_video: bool,
+@@ -215,6 +224,7 @@ impl Default for FTSession {
+             last_rekey: Default::default(),
+             creation_time: duration_since_epoch().as_millis() as u64,
+             is_ringing_inaccurate: Default::default(),
++            snapshot_ms: None,
+             mode: Default::default(),
+             is_video: Default::default(),
+             recent_member_adds: Default::default(),
+@@ -292,7 +302,14 @@ impl FTSession {
+         }
+         for participant in participants {
+             let ftparticipant = self.participants.entry(participant.identifier.to_string()).or_default();
+-            ftparticipant.handle = handle_to_ids(participant.handle.as_ref().expect("No handle?"));
++            let Some(handle) = participant.handle.as_ref() else { continue };
++            let handle = handle_to_ids(handle);
++            if ftparticipant.handle != handle {
++                ftparticipant.token = None;
++                ftparticipant.last_join_date = None;
++                ftparticipant.pending_setup = None;
++            }
++            ftparticipant.handle = handle;
+             ftparticipant.participant_id = participant.identifier;
+             // don't let other participants tell us whether we are active or not
+             if Some(base64_encode(&token)) != ftparticipant.token {
+@@ -305,6 +322,12 @@ impl FTSession {
+         for allocation in &allocations.allocations {
+             let id = allocation.id as u64;
+             let participant = self.participants.entry(id.to_string()).or_default();
++            if participant.token.as_ref().is_some_and(|t| t != &base64_encode(allocation.token.as_ref()))
++                || (!participant.handle.is_empty() && participant.handle != allocation.participant) {
++                participant.active = None;
++                participant.pending_setup = None;
++                participant.last_join_date = None;
++            }
+             participant.handle = allocation.participant.clone();
+             participant.participant_id = id;
+             participant.token = Some(base64_encode(allocation.token.as_ref()));
+@@ -568,8 +591,16 @@ impl FTClient {
+             session.is_video,
+         ).await?);
+ 
+-        for participant in session.participants.values() {
++        let av = session.connection.as_ref().ok_or(PushError::BadMsg)?;
++        for participant in session.participants.values_mut() {
+             let Some(active) = &participant.active else { continue };
++            if active.identifier != participant.participant_id { continue; }
++            if let Some((token, setup)) = participant.pending_setup.take() {
++                if av.link.token_to_participant(&token).await == Some(participant.participant_id) {
++                    av.handle_prekey(participant.participant_id, setup).await?;
++                    info!("Applied invitation setup");
++                }
++            }
+             if active.avc_data.is_empty() {
+                 continue
+             }
+@@ -713,97 +744,51 @@ impl FTClient {
+         Ok(link)
+     }
+ 
+-    // Not needed for screen sharing, will use later when adding SharePlay.
+-    // pub async fn add_activity(&self, guid: &str) -> Result<(), PushError> {
+-    //     let mut message = ConversationMessage::default();
+-    //     message.set_type(ConversationMessageType::AddActivitySession);
+-    //     let create_time = duration_since_epoch().as_secs_f64();
+-
+-    //     #[derive(Serialize)]
+-    //     #[serde(rename_all = "camelCase")]
+-    //     struct ScreenShareContext {
+-    //         sharer_handle_value: String,
+-    //         current_remote_attributes: RemoteAttributes,
+-    //     }
+-
+-    //     #[derive(Serialize)]
+-    //     #[serde(rename_all = "camelCase")]
+-    //     struct RemoteAttributes {
+-    //         device_family: u64,
+-    //         device_home_button_type: u64,
+-    //         style: u64,
+-    //         display_scale: f64,
+-    //         scale_factor: f64,
+-    //         system_root_layer_transform: String,
+-    //         corner_radius: f64,
+-    //         original_width: f64,
+-    //         original_height: f64,
+-    //         is_windowed: bool,
+-    //     }
+-
+-    //     let mut state = self.state.write().await;
+-    //     let session = state.sessions.get_mut(guid).expect("No session found!");
+-    //     let my_handle = session.my_handles.first().expect("No handle").clone();
+-
+-    //     let handle = handle_from_ids(&my_handle);
+-
+-    //     let context = plist_to_bin(&ScreenShareContext {
+-    //         sharer_handle_value: handle.value.clone(),
+-    //         current_remote_attributes: RemoteAttributes {
+-    //             device_family: 2,
+-    //             device_home_button_type: 2,
+-    //             style: 1,
+-    //             display_scale: 2.0,
+-    //             scale_factor: 1.0,
+-    //             // Literally the string, not a null: it is how an unset transform is encoded.
+-    //             system_root_layer_transform: "$null".to_string(),
+-    //             corner_radius: 0.0,
+-    //             original_width: 0.0,
+-    //             original_height: 0.0,
+-    //             is_windowed: false,
+-    //         },
+-    //     })?;
+-    //     message.conversation_group_uuid_string = guid.to_string();
+-
+-    //     message.activity_sessions.push(ConversationActivitySession {
+-    //         identifier_uuid_string: Uuid::new_v4().to_string().to_uppercase(),
+-    //         activity: Some(ConversationActivity {
+-    //             identifier_uuid_string: Uuid::new_v4().to_string().to_uppercase(),
+-    //             application_context: context,
+-    //             bundle_identifier: "com.apple.TelephonyUtilities".to_owned(),
+-    //             activity_identifier: "com.apple.FaceTime.ScreenSharing".to_owned(),
+-    //             activity_context: Some(ConversationActivityContext {
+-    //                 context_identifier: "CPGroupActivityScreenSharingContext".to_owned(),
+-    //                 action_description: "Share Screen".to_owned(),
+-    //                 ongoing_description: "Sharing Screen".to_owned(),
+-    //                 completed_description: "Shared Screen".to_owned(),
+-    //             }),
+-    //             originator_handle: Some(handle.clone()),
+-    //             updated_date_epoch_time: create_time,
+-    //             activity_metadata: Some(ConversationActivityMetadata {
+-    //                 supports_continuation_on_tv: Some(false),
+-    //                 title: Some("Screen Sharing".to_string()),
+-    //                 subtitle: Some(handle.value.to_string()),
+-    //                 preferred_broadcasting_attributes: Some(0),
+-    //                 scene_association_behavior: Some(ConversationActivitySceneAssociationBehavior {
+-    //                     // true for interaction
+-    //                     should_associate_scene: Some(false),
+-    //                     ..Default::default()
+-    //                 }),
+-    //                 lifetime_policy: Some(2),
+-    //                 ..Default::default()
+-    //             }),
+-    //             is_system_activity: Some(false),
+-    //             timestamp_as_time_interval_since_reference_date: Some(create_time - 978307200.0 /* apple 2001 epoch */),
+-    //             ..Default::default()
+-    //         }),
+-    //         creation_date_epoch_time: create_time,
+-    //     });
+-
+-    //     self.message_session(my_handle, message, session, None).await?;
+-        
+-    //     Ok(())
+-    // }
++    /// Describes our screen share as Apple's activity. The same value goes to
++    /// `announce_screen_share` and later to `end_screen_share`.
++    pub async fn screen_share_activity(&self, guid: &str) -> Result<ConversationActivitySession, PushError> {
++        let my_handle = {
++            let state = self.state.read().await;
++            let session = state.sessions.get(guid).ok_or(PushError::BadMsg)?;
++            session.my_handles.first().ok_or(PushError::NoHandle)?.clone()
++        };
++        let now = duration_since_epoch().as_secs_f64();
++        facenative_shareplay::screen_share_activity(handle_from_ids(&my_handle), now)
++    }
++
++    pub async fn announce_screen_share(&self, guid: &str, activity: &ConversationActivitySession) -> Result<(), PushError> {
++        self.send_activity(guid, ConversationMessageType::AddActivitySession, activity).await
++    }
++
++    pub async fn end_screen_share(&self, guid: &str, activity: &ConversationActivitySession) -> Result<(), PushError> {
++        self.send_activity(guid, ConversationMessageType::RemoveActivitySession, activity).await
++    }
++
++    async fn send_activity(&self, guid: &str, kind: ConversationMessageType, activity: &ConversationActivitySession) -> Result<(), PushError> {
++        // Copied out so that the call state is not locked while sending.
++        let session = self.state.read().await.sessions.get(guid).ok_or(PushError::BadMsg)?.clone();
++        let my_handle = session.my_handles.first().ok_or(PushError::NoHandle)?.clone();
++        let mut message = ConversationMessage::default();
++        message.set_type(kind);
++        message.conversation_group_uuid_string = guid.to_string();
++        message.activity_sessions.push(activity.clone());
++        self.message_session(my_handle, message, &session, None).await
++    }
++
++    /// Asks the relay for the activity's data channel and logs the answer.
++    pub async fn probe_activity_channel(&self, guid: &str) -> Result<(), PushError> {
++        let link = {
++            let state = self.state.read().await;
++            let session = state.sessions.get(guid).ok_or(PushError::BadMsg)?;
++            session.connection.as_ref().ok_or(PushError::BadMsg)?.link.clone()
++        };
++        let operation = facenative_shareplay::PLUGIN_REGISTER;
++        let request = facenative_shareplay::plugin_request(operation);
++        info!("SharePlay channel: asking for {} with operation {operation} (unconfirmed)", facenative_shareplay::PLUGIN_NAME);
++        let (status, body) = link.request_plugin(request).await?;
++        info!("SharePlay channel: status {status}, reply {}", facenative_shareplay::describe_reply(&body));
++        Ok(())
++    }
+ 
+     pub async fn upgrade_to_video(&self, guid: &str, request: bool) -> Result<(), PushError> {
+         let mut state = self.state.write().await;
+@@ -856,6 +841,7 @@ impl FTClient {
+             last_rekey: None,
+             creation_time: duration_since_epoch().as_millis() as u64,
+             is_ringing_inaccurate: true,
++            snapshot_ms: None,
+             mode: Some(FTMode::Outgoing),
+             recent_member_adds: HashMap::new(),
+             connection: None,
+@@ -1475,6 +1461,12 @@ impl FTClient {
+     pub async fn handle(&self, msg: APSMessage) -> Result<Option<FTMessage>, PushError> {
+         let APSMessage::Notification { id: _, topic, token: _, payload, channel: _ } = &msg else { return Ok(None) };
+         if topic == &sha1("com.apple.private.alloy.quickrelay".as_bytes()) {
++            // Other QuickRelay responses share this topic. Only allocations
++            // carry a roster. Never replace the live roster with an empty one.
++            if !payload.as_dictionary().is_some_and(|fields| fields.contains_key("qal")) {
++                info!("QuickRelay push without a roster: {}", facenative_shareplay::describe_fields(payload));
++                return Ok(None);
++            }
+             let allocate_response = match plist::from_value::<QuickRelayAllocationsResponse>(payload) {
+                 Ok(e) => e,
+                 Err(e) => {
+@@ -1483,7 +1475,7 @@ impl FTClient {
+                 }
+             };
+ 
+-            let uuid = Uuid::from_bytes(allocate_response.session_id.as_ref().try_into().unwrap());
++            let uuid = Uuid::from_slice(allocate_response.session_id.as_ref()).map_err(|_| PushError::BadMsg)?;
+             let mut session = self.state.write().await;
+             let Some(item) = session.sessions.get_mut(&uuid.to_string().to_uppercase()) else { return Ok(None) };
+ 
+@@ -1499,13 +1491,17 @@ impl FTClient {
+         }
+ 
+ 
+-        let Some(IDSRecvMessage { message_unenc: Some(message), target: Some(target), command, token: Some(token), sender: Some(sender), ns_since_epoch: Some(ns_since_epoch), .. }) = 
++        let Some(IDSRecvMessage { verification_failed: false, message_unenc: Some(message), target: Some(target), command, token: Some(token), sender: Some(sender), ns_since_epoch: Some(ns_since_epoch), .. }) =
+                 self.identity.receive_message(msg, &["com.apple.private.alloy.facetime.multi", "com.apple.private.alloy.facetime.video"]).await? else { return Ok(None) };
+         Ok(if command == 242 { // NiceData
+             let bytes = message.bytes()?;
+             debug!("Facetime IDS message came in as {}", encode_hex(&bytes));
+             let decoded = ConversationMessage::decode(&mut Cursor::new(&bytes))?;
+             debug!("Decoded {:#?}", decoded);
++            facenative_shareplay::log_chunks(
++                &format!("Call message {:?} ({})", decoded.r#type(), decoded.r#type),
++                &facenative_shareplay::describe_message(&bytes),
++            );
+ 
+             match decoded.r#type() {
+                 ConversationMessageType::LinkChanged | ConversationMessageType::LinkCreated => {
+@@ -1533,6 +1529,10 @@ impl FTClient {
+                     let mut state = self.state.write().await;
+                     if let Some(session) = state.sessions.get_mut(&decoded.conversation_group_uuid_string) {
+                         session.is_ringing_inaccurate = false;
++                        // A second device declining an invitation cannot end an established leg.
++                        if let Some(av) = &session.connection {
++                            if av.has_participants().await { return Ok(None) }
++                        }
+                         session.mode = Some(FTMode::MissedOutgoing); // mark as incoming
+                         self.leave(session).await?;
+                         (self.update_state)(&state);
+@@ -1619,12 +1619,29 @@ impl FTClient {
+                     session.unpack_members(&decoded_context.members);
+                     // warn active_participants IS EMPTY HERE
+ 
++                    // An empty capability blob is valid while relay setup is in flight.
++                    // Do not let it prevent the prekey and participant update below.
+                     if let Some(conn) = &session.connection {
+-                        let p: u64 = participant.into();
+-                        conn.import_avc(participant.into(), avc_data.as_ref()).await?;
++                        let data: &[u8] = avc_data.as_ref();
++                        if !data.is_empty() {
++                            conn.import_avc(participant.into(), data).await?;
++                        }
+                     }
+ 
++                    let mut pending_setup = received.prekey.as_ref().zip(received.prekey_wrap_mode)
++                        .map(|(public, mode)| (token.to_vec(), QuickRelayPreKey {
++                            public_prekey: public.clone(), wrap_mode: mode,
++                            creation_date: ns_since_epoch as f64 / 1_000_000_000.0,
++                        }));
++                    if let Some(av) = &session.connection {
++                        if let Some((source, setup)) = pending_setup.take() {
++                            if av.link.token_to_participant(&source).await == Some(participant.into()) {
++                                av.handle_prekey(participant.into(), setup).await?;
++                            }
++                        }
++                    }
+                     session.participants.insert(participant.to_string(), FTParticipant {
++                        pending_setup,
+                         token: Some(base64_encode(&token)),
+                         participant_id: participant.into(),
+                         last_join_date: Some(ns_since_epoch / 1000000),
+@@ -1668,6 +1685,13 @@ impl FTClient {
+                         session.report_id = report.conversation_id.clone();
+                         session.start_time = Some((UNIX_TO_2001 + Duration::from_secs_f64(report.timebase)).as_millis() as u64);
+                     }
++                    // A live update may corroborate a saved session only when the
++                    // reporting endpoint matches a previously known member.
++                    let reporter = session.participants.values().any(|p|
++                        p.handle == sender && p.token.as_deref() == Some(base64_encode(&token).as_str())
++                        && message.active_participants.iter().any(|a| a.identifier == p.participant_id));
++                    session.snapshot_ms = (reporter && message.report_data.is_some())
++                        .then_some(ns_since_epoch / 1_000_000);
+                     session.unpack_participants(&message.active_participants, &self.conn.get_token().await);
+                     let result: Option<FTMessage> = match message.r#type() {
+                         ConversationMessageType::AddMember => {
+@@ -1709,13 +1733,20 @@ impl FTClient {
+                         } else {
+                             warn!("Ignoring prekey for unknwon participant!");
+                         }
++                    } else if let Some(p) = session.participants.values_mut().find(|p|
++                        p.active.is_some() && p.handle == sender &&
++                        p.token.as_deref() == Some(base64_encode(&token).as_str())) {
++                        p.pending_setup = Some((token.to_vec(), QuickRelayPreKey {
++                            public_prekey: prekey.clone(), wrap_mode: *wrap_mode,
++                            creation_date: ns_since_epoch as f64 / 1_000_000_000.0,
++                        }));
+                     }
+ 
+                     (self.update_state)(&state);
+                     None
+                 }
+                 (211, _, _, wire) => {
+-                    info!("Got keys message {wire:?}");
++                    info!("Got keys message");
+                     if let Some(session) = &session.connection {
+                         if let Some(participant) = session.link.token_to_participant(&token).await {
+                             if let Some(skm) = &wire.session_key_material {
+@@ -1740,6 +1771,8 @@ impl FTClient {
+                         }
+                     }
+                     participant.active = None;
++                    participant.pending_setup = None;
++                    session.snapshot_ms = None;
+                     let handle_left = participant.handle.clone();
+ 
+                     if handle_left.starts_with("temp:") {
+--- a/src/ids/link.rs
++++ b/src/ids/link.rs
+@@ -278,7 +278,7 @@ impl QRMessage {
+         if self.has_transition_streams {
+             if let Some(count) = self.transition_stream_count {
+                 idx += (count as usize + 1) * 2;
+-            } else {
++            } else if !crate::avconference::facenative_media::looks_like_rtp_media_packet(body) {
+                 idx += 8 * 2;
+             }
+         }
+@@ -1308,15 +1308,23 @@ impl<'t> Iterator for QRParser<'t> {
+ 
+         self.prev_packet = Some(intermediate.header.clone());
+ 
+-        if self.counter != 1 || intermediate.header.has_transition_streams {
++        let has_transition_payload = intermediate.header.has_transition_streams
++            && !(intermediate.header.transition_stream_count.is_none()
++                && crate::avconference::facenative_media::looks_like_rtp_media_packet(intermediate.body));
++        if self.counter != 1 || has_transition_payload {
+             // following packet
+             self.p = intermediate.header.parse_loose_body(self.total, &mut intermediate.body)?;
+         } else {
+             // main packet, save channel characteristics
+             intermediate.header.save_good_packet();
+             if let Some(len) = intermediate.header.packet_length {
+-                self.p = &intermediate.body[len as usize..];
+-                intermediate.body = &intermediate.body[..len as usize];
++                let len = len as usize;
++                if len <= intermediate.body.len() {
++                    self.p = &intermediate.body[len..];
++                    intermediate.body = &intermediate.body[..len];
++                } else {
++                    self.p = &[];
++                }
+             } else {
+                 self.p = &[];
+             }
+@@ -1400,6 +1408,13 @@ pub struct GlobalPacket {
+     pub current_idx: usize,
+ }
+ 
++impl GlobalPacket {
++    pub(crate) fn omitted_relay_participant(&self) -> bool {
++        matches!(self.link, LinkType::Pod | LinkType::Relay)
++            && self.original.as_ref().is_some_and(|header| header.participant_id.is_none())
++    }
++}
++
+ static EMPTY_MATERIALS: LazyLock<HashMap<Vec<u8>, qrp::IdsqrProtoMaterialInfo>> = LazyLock::new(|| HashMap::new());
+ 
+ // Map material = storage[owner][receiver][material id]
+@@ -2398,27 +2413,25 @@ impl GlobalLink {
+         let data: QuickRelaySignedData = plist::from_bytes(raw)?;
+         
+         let sid = Uuid::from_bytes(self.session_id.clone().try_into().unwrap());
+-        if Uuid::from_str(&data.session_id).unwrap() != sid {
+-            panic!("Bad session id!!");
++        if Uuid::from_str(&data.session_id).ok() != Some(sid) {
++            return Err(PushError::BadMsg);
+         }
+ 
+-        let user = self.state.lock().await.configuration.allocations.iter().find(|i| i.id == participant).expect("No participant?").clone();
+-        let mut token = self.identity.cache.lock().await.get_targets(
++        let user = self.state.lock().await.configuration.allocations.iter().find(|i| i.id == participant).cloned().ok_or(PushError::BadMsg)?;
++        let token = self.identity.cache.lock().await.get_targets(
+             TOPIC, 
+             &self.handle, 
+             &[user.participant.clone()], 
+             &[MessageTarget::Token(user.token.clone().into())]
+         )?;
+-        assert!(!token.is_empty(), "Token not found!!");
+-
+-        let token = token.remove(0);
+-        let key = token.delivery_data.get_device_key().expect("no device key??");
++        let token = token.first().ok_or(PushError::BadMsg)?;
++        let key = token.delivery_data.get_device_key().ok_or(PushError::BadMsg)?;
+         let verify_data = [
+             b"com.apple.FaceTime.QRKeying",
+             data.session_id.as_bytes(),
+             data.payload.as_ref(),
+         ].concat();
+-        key.verify(MessageDigest::sha256(), &verify_data, data.signature.as_ref().to_vec().try_into().unwrap())?;
++        key.verify(MessageDigest::sha256(), &verify_data, data.signature.as_ref().to_vec().try_into().map_err(|_| PushError::BadMsg)?)?;
+ 
+         Ok(data.payload.into())
+     }
+@@ -2427,17 +2440,63 @@ impl GlobalLink {
+         self.connected.lock().await.contact_qr(method, path, message).await
+     }
+ 
++    /// Sends a plugin request and returns the raw answer. Unlike `contact_qr`,
++    /// it does not hold the connection while waiting, so media keeps flowing.
++    pub async fn request_plugin(&self, body: Vec<u8>) -> Result<(u16, Vec<u8>), PushError> {
++        let txn_id: u32 = rand::random();
++        let req = Request::builder()
++            .method("PUT")
++            .uri(format!("https://{}/QR/PluginControl", self.relay_addr))
++            .header("version", "1.1")
++            .header("user-agent", "GFT/2.0")
++            .header("accept", "*/*")
++            .header("txn_id", txn_id.to_string())
++            .header("content-length", body.len().to_string())
++            .body(()).unwrap();
++
++        let mut h3 = self.connected.lock().await.h3.clone();
++        let mut stream = h3.send_request(req).await?;
++        stream.send_data(body.into()).await?;
++        stream.finish().await?;
++
++        let resp = stream.recv_response().await?;
++        let mut total = vec![];
++        while let Some(mut chunk) = stream.recv_data().await? {
++            let base = total.len();
++            total.resize(base + chunk.remaining(), 0);
++            chunk.copy_to_slice(&mut total[base..]);
++        }
++        Ok((resp.status().as_u16(), total))
++    }
++
+     async fn handle_ids(&self, packet: GlobalPacket, ids: LinkMessage) -> Result<(), PushError> {
+-        let Some(id) = packet.participant else {
+-            warn!("Dropping IDS command from unkown participant ID!");
+-            return Ok(())
++        let id = match packet.participant {
++            Some(id) => id,
++            None if packet.omitted_relay_participant() => {
++                let active = self.state.lock().await.active_participants.clone();
++                if active.len() == 1 {
++                    active[0] as i64
++                } else {
++                    warn!("Dropping IDS command from unkown participant ID!");
++                    return Ok(())
++                }
++            }
++            None => {
++                warn!("Dropping IDS command from unkown participant ID!");
++                return Ok(())
++            }
+         };
+         match ids.command {
+             6 => {
+-                let parts = ids.parameters.iter().find_map(|i| if let LinkParameter::RelayLinkInterfaceInfo(interface) = i { Some(interface) } else { None }).expect("malformed command??");
+-                let interface = parts.items.first().expect("no interfface item??");
+-                
+-                self.participant_states.write().unwrap().get_mut(&id).expect("no snding state?").1 = Some(interface.relay_link_id);
++                let parts = ids.parameters.iter().find_map(|i| if let LinkParameter::RelayLinkInterfaceInfo(interface) = i { Some(interface) } else { None }).ok_or(PushError::BadMsg)?;
++                let interface = parts.items.first().ok_or(PushError::BadMsg)?;
++
++                if let Some(entry) = self.participant_states.write().unwrap().get_mut(&id) {
++                    entry.1 = Some(interface.relay_link_id);
++                } else {
++                    warn!("No sending state for IDS interface update");
++                    return Ok(());
++                }
+ 
+                 let mut data = self.state.lock().await;
+                 let p2p = data.participant_p2p.entry(id).or_default();
+@@ -2454,7 +2513,7 @@ impl GlobalLink {
+                 }
+             },
+             4 => {
+-                let parts = ids.parameters.iter().find_map(|i| if let LinkParameter::ConnectionData(data) = i { Some(data) } else { None }).expect("malformed data command??");
++                let parts = ids.parameters.iter().find_map(|i| if let LinkParameter::ConnectionData(data) = i { Some(data) } else { None }).ok_or(PushError::BadMsg)?;
+                 let mut data = self.state.lock().await;
+ 
+                 let p2p = data.participant_p2p.entry(id).or_default();
+@@ -2473,6 +2532,7 @@ impl GlobalLink {
+ 
+     fn update_active_participants(&self, mut active_participants: Vec<u64>, state: &mut GlobalLinkState) {
+         active_participants.sort();
++        active_participants.dedup();
+         state.active_participants.sort();
+         if state.active_participants == active_participants {
+             info!("Ignoring duplicate pariticpant update request!");
+@@ -2624,7 +2684,7 @@ impl GlobalLink {
+         // participants_generation needs to be separate from session_generation to avoid ignoring
+         // empty participant lists after an ambiguous empty return from update_subscribed_streams.
+         if !published_streams.is_empty() || generation > state.participants_generation {
+-            let active_participants: Vec<u64> = published_streams.iter().map(|p| p.peer_participant_id()).collect();
++            let active_participants: Vec<u64> = published_streams.iter().filter_map(|p| p.peer_participant_id).collect();
+             self.update_active_participants(active_participants, state);
+         }
+         state.participants_generation = generation;
+@@ -2907,7 +2967,9 @@ impl GlobalLink {
+                 return Ok(())
+             };
+ 
+-            avc.send_datagram(packet.into()).expect("Failed to send packet!");
++            if let Err(e) = avc.send_datagram(packet.into()) {
++                warn!("Failed to send relay datagram: {e}");
++            }
+         } else {
+             let turn = TurnData::build_manual(self.relay_split.channel_id.load(Ordering::Relaxed), &packet);
+             self.relay_split.inner.send_to(&turn, self.relay_addr)?;
+--- /dev/null
++++ b/src/facenative_shareplay.rs
+@@ -0,0 +1,211 @@
++//! Test support for Apple's screen sharing activity: what we announce, the
++//! relay request that opens its data channel, and a log of what comes back.
++//! Tested in facenative_core: the tests of this crate need a missing key file.
++use crate::facetime::facetimep::{ConversationActivity, ConversationActivityContext, ConversationActivityMetadata, ConversationActivitySceneAssociationBehavior, ConversationActivitySession, Handle};
++use crate::ids::link::qrp::{IdsqrProtoH3Message, IdsqrProtoPluginControlRequest};
++use crate::util::{encode_hex, plist_to_bin};
++use crate::PushError;
++use prost::Message;
++use serde::Serialize;
++use uuid::Uuid;
++
++/// Name CopresenceCore registers with the relay (iOS 26.1).
++pub const PLUGIN_NAME: &str = "PubSub";
++/// Not confirmed. The iOS code only shows that 2 means a peer has left, and
++/// that register is a different number.
++pub const PLUGIN_REGISTER: u32 = 1;
++/// Seconds between 1970 and Apple's 2001 reference date.
++const APPLE_EPOCH: f64 = 978307200.0;
++/// Logcat cuts entries at about 4000 bytes.
++const LOG_CHUNK: usize = 3000;
++
++#[derive(Serialize)]
++#[serde(rename_all = "camelCase")]
++struct ScreenShareContext {
++    sharer_handle_value: String,
++    current_remote_attributes: RemoteAttributes,
++}
++
++#[derive(Serialize)]
++#[serde(rename_all = "camelCase")]
++struct RemoteAttributes {
++    device_family: u64,
++    device_home_button_type: u64,
++    style: u64,
++    display_scale: f64,
++    scale_factor: f64,
++    system_root_layer_transform: String,
++    corner_radius: f64,
++    original_width: f64,
++    original_height: f64,
++    is_windowed: bool,
++}
++
++pub fn screen_share_activity(handle: Handle, now: f64) -> Result<ConversationActivitySession, PushError> {
++    let context = plist_to_bin(&ScreenShareContext {
++        sharer_handle_value: handle.value.clone(),
++        current_remote_attributes: RemoteAttributes {
++            device_family: 2,
++            device_home_button_type: 2,
++            style: 1,
++            display_scale: 2.0,
++            scale_factor: 1.0,
++            // Literally the string, not a null: it is how an unset transform is encoded.
++            system_root_layer_transform: "$null".to_string(),
++            corner_radius: 0.0,
++            original_width: 0.0,
++            original_height: 0.0,
++            is_windowed: false,
++        },
++    })?;
++    let id = || Uuid::new_v4().to_string().to_uppercase();
++    Ok(ConversationActivitySession {
++        identifier_uuid_string: id(),
++        activity: Some(ConversationActivity {
++            identifier_uuid_string: id(),
++            application_context: context,
++            bundle_identifier: "com.apple.TelephonyUtilities".to_owned(),
++            activity_identifier: "com.apple.FaceTime.ScreenSharing".to_owned(),
++            activity_context: Some(ConversationActivityContext {
++                context_identifier: "CPGroupActivityScreenSharingContext".to_owned(),
++                action_description: "Share Screen".to_owned(),
++                ongoing_description: "Sharing Screen".to_owned(),
++                completed_description: "Shared Screen".to_owned(),
++            }),
++            activity_metadata: Some(ConversationActivityMetadata {
++                supports_continuation_on_tv: Some(false),
++                title: Some("Screen Sharing".to_string()),
++                subtitle: Some(handle.value.clone()),
++                preferred_broadcasting_attributes: Some(0),
++                scene_association_behavior: Some(ConversationActivitySceneAssociationBehavior {
++                    // rustpush notes this is true when the viewer may interact.
++                    should_associate_scene: Some(true),
++                    ..Default::default()
++                }),
++                lifetime_policy: Some(2),
++                ..Default::default()
++            }),
++            originator_handle: Some(handle),
++            updated_date_epoch_time: now,
++            is_system_activity: Some(false),
++            timestamp_as_time_interval_since_reference_date: Some(now - APPLE_EPOCH),
++            ..Default::default()
++        }),
++        creation_date_epoch_time: now,
++    })
++}
++
++pub fn plugin_request(operation: u32) -> Vec<u8> {
++    IdsqrProtoH3Message {
++        plugincontrol_request: Some(IdsqrProtoPluginControlRequest {
++            plugin_operation: Some(operation),
++            plugin_name: Some(PLUGIN_NAME.to_owned()),
++            ..Default::default()
++        }),
++        ..Default::default()
++    }
++    .encode_to_vec()
++}
++
++fn varint(data: &mut &[u8]) -> Option<u64> {
++    let mut value = 0u64;
++    for shift in (0..64).step_by(7) {
++        let (&byte, rest) = data.split_first()?;
++        *data = rest;
++        value |= u64::from(byte & 0x7f) << shift;
++        if byte & 0x80 == 0 {
++            return Some(value);
++        }
++    }
++    None
++}
++
++fn take<'a>(data: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
++    if data.len() < len {
++        return None;
++    }
++    let (head, rest) = data.split_at(len);
++    *data = rest;
++    Some(head)
++}
++
++/// Fields of a ConversationMessage whose contents stay out of the log: people,
++/// call links, encrypted payloads and connection blobs. Only sizes are shown.
++fn is_private(field: u64) -> bool {
++    matches!(field, 4 | 6 | 10 | 11 | 12 | 14 | 15 | 20 | 21 | 22 | 23)
++}
++
++/// Lists the top level fields of a raw ConversationMessage, including those
++/// missing from our definition, which decoding would silently drop.
++pub fn describe_message(data: &[u8]) -> String {
++    describe(data, is_private)
++}
++
++/// Same for a relay reply, whose other fields can hold tokens and keys: only
++/// the plugin answers (11 and 12) and plain numbers are shown.
++pub fn describe_reply(data: &[u8]) -> String {
++    describe(data, |field| !matches!(field, 11 | 12))
++}
++
++fn describe(mut data: &[u8], hidden: fn(u64) -> bool) -> String {
++    let mut out = Vec::new();
++    while !data.is_empty() {
++        let field = (|| {
++            let key = varint(&mut data)?;
++            let field = key >> 3;
++            Some(match key & 7 {
++                0 => format!("{field}={}", varint(&mut data)?),
++                1 => format!("{field}=f64:{}", encode_hex(take(&mut data, 8)?)),
++                5 => format!("{field}=f32:{}", encode_hex(take(&mut data, 4)?)),
++                2 => {
++                    let len = usize::try_from(varint(&mut data)?).ok()?;
++                    let body = take(&mut data, len)?;
++                    if hidden(field) {
++                        format!("{field}=[{len} bytes hidden]")
++                    } else {
++                        format!("{field}=[{len}]{}", encode_hex(body))
++                    }
++                }
++                _ => return None,
++            })
++        })();
++        match field {
++            Some(field) => out.push(field),
++            None => {
++                out.push(format!("unreadable, {} bytes left", data.len()));
++                break;
++            }
++        }
++    }
++    out.join(" ")
++}
++
++/// Names and sizes only: these pushes can carry relay keys.
++pub fn describe_fields(payload: &plist::Value) -> String {
++    let Some(fields) = payload.as_dictionary() else {
++        return "not a dictionary".to_owned();
++    };
++    let mut out: Vec<String> = fields
++        .iter()
++        .map(|(key, value)| match value {
++            plist::Value::Data(data) => format!("{key}=data[{}]", data.len()),
++            plist::Value::String(text) => format!("{key}=string[{}]", text.len()),
++            plist::Value::Array(items) => format!("{key}=array[{}]", items.len()),
++            plist::Value::Dictionary(items) => format!("{key}=dictionary[{}]", items.len()),
++            plist::Value::Integer(number) => format!("{key}={number}"),
++            plist::Value::Boolean(flag) => format!("{key}={flag}"),
++            _ => format!("{key}=other"),
++        })
++        .collect();
++    out.sort();
++    out.join(" ")
++}
++
++pub fn log_chunks(label: &str, text: &str) {
++    let chars: Vec<char> = text.chars().collect();
++    let total = chars.chunks(LOG_CHUNK).count();
++    for (index, chunk) in chars.chunks(LOG_CHUNK).enumerate() {
++        let chunk: String = chunk.iter().collect();
++        log::info!("{label} {}/{total}: {chunk}", index + 1);
++    }
++}

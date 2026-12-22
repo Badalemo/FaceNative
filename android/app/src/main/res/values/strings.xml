@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">FaceNative</string>
+    <string name="telecom_account_label">FaceNative FaceTime</string>
+    <string name="notif_channel_push">Background Push Service</string>
+    <string name="notif_channel_calls">FaceTime Calls</string>
+    <string name="notif_channel_missed">Missed calls</string>
+</resources>
