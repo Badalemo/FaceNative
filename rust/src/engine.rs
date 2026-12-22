@@ -649,6 +649,22 @@ impl FaceNativeEngine {
         }
     }
 
+    pub fn send_screen_audio_pcm(&self, data: &[u8], timestamp: u32) {
+        if self.loopback.is_active() { return; }
+        let Some(bridge) = self.signaling.active_bridge() else { return };
+        match bridge.push_screen_audio_pcm(data, timestamp) {
+            Ok(true) => {
+                self.rt.spawn(async move {
+                    if let Err(e) = bridge.announce_screen_sound().await {
+                        warn!("Share sound announcement failed: {e}");
+                    }
+                });
+            }
+            Ok(false) => {}
+            Err(e) => warn!("Share sound send failed: {e}"),
+        }
+    }
+
     pub fn send_audio_pcm(&self, data: &[u8]) {
         if self.loopback.is_active() {
             if !self.loopback.record_audio_frame() { return; }

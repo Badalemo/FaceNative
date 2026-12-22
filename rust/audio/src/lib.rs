@@ -1,7 +1,7 @@
 //! One-to-one FaceTime microphone audio and the sound of the other side's screen share.
 mod evs;
 mod share;
-pub use share::{ShareReceiver, SHARE_CHANNELS, SHARE_RATE};
+pub use share::{ShareReceiver, ShareTransmitter, SHARE_CHANNELS, SHARE_PCM_BYTES, SHARE_RATE};
 use fdk_aac::dec::{Decoder, Transport};
 use fdk_aac_sys as sys;
 use std::{ffi::c_void, ptr};

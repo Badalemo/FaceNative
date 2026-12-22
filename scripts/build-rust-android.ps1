@@ -29,7 +29,7 @@ foreach ($suffix in (193..201) + 208) {
 
 try {
     $ErrorActionPreference = "Continue"
-    foreach ($file in 'rustpush-facetime.patch', 'rustpush-audio.patch', 'rustpush-signin.patch', 'rustpush-pushid.patch', 'rustpush-media.patch', 'rustpush-call-routing.patch', 'rustpush-rate.patch') {
+    foreach ($file in 'rustpush-facetime.patch', 'rustpush-audio.patch', 'rustpush-signin.patch', 'rustpush-pushid.patch', 'rustpush-media.patch', 'rustpush-call-routing.patch', 'rustpush-rate.patch', 'rustpush-share-sound.patch') {
         $patch = Join-Path $PSScriptRoot $file
         & git -C $rustpush apply --reverse --check $patch 2>$null
         if ($LASTEXITCODE -ne 0) {

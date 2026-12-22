@@ -379,6 +379,18 @@ pub extern "system" fn Java_com_facenative_android_core_NativeBridge_nativeSendS
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_facenative_android_core_NativeBridge_nativeSendScreenAudioPcm(
+    env: JNIEnv,
+    _class: JClass,
+    data: JByteArray,
+    timestamp: jint,
+) {
+    let Ok(engine) = FaceNativeEngine::get() else { return };
+    let Ok(bytes) = env.convert_byte_array(data) else { return };
+    engine.send_screen_audio_pcm(&bytes, timestamp as u32);
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_facenative_android_core_NativeBridge_nativeSendAudioPcm(
     env: JNIEnv,
     _class: JClass,

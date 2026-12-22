@@ -1,9 +1,9 @@
-//! Sound of the other side's screen share: RTP payload 101, a 48 kHz stream group of its own.
+//! Sound of a screen share, in either direction: RTP payload 101, a 48 kHz stream group of its own.
 //!
 //! Packets advance 960 ticks and carry two 480-sample AAC-ELD units, framed like the microphone's
 //! payload 104. The call setup does not say whether they are mono or stereo, and an ELD unit does
 //! not either, so both decoders run until the bitstream rules one of them out.
-use crate::{decoder, encoder, units, Decoder, Result, MAX_FRAMES, SAMPLES};
+use crate::{decoder, encoder, units, Decoder, Result, Transmitter, MAX_FRAMES, PCM_BYTES, SAMPLES};
 
 pub const SHARE_RATE: u32 = 48_000;
 /// Decoded sound is always interleaved stereo, whatever was sent.
@@ -35,6 +35,32 @@ fn long_units(mut data: &[u8]) -> Result<Vec<&[u8]>> {
         return Err("empty audio packet");
     }
     Ok(frames)
+}
+
+/// 20 ms of 48 kHz mono PCM16LE: one outgoing packet.
+pub const SHARE_PCM_BYTES: usize = PCM_BYTES * 2;
+
+/// Encodes our own shared sound. An iPhone sends and expects one channel here.
+pub struct ShareTransmitter(Transmitter);
+
+impl ShareTransmitter {
+    pub fn open() -> Result<Self> {
+        Ok(Self(encoder(SHARE_RATE, 1, 64_000)?.0))
+    }
+
+    /// Two length-prefixed units. None while the encoder has nothing to give yet.
+    pub fn packet(&mut self, pcm: &[u8]) -> Result<Option<Vec<u8>>> {
+        if pcm.len() != SHARE_PCM_BYTES {
+            return Err("expected 960 PCM samples");
+        }
+        let mut packet = vec![];
+        for half in pcm.chunks_exact(PCM_BYTES) {
+            if let Some((unit, _)) = self.0.packet(half)? {
+                packet.extend_from_slice(unit);
+            }
+        }
+        Ok((!packet.is_empty()).then_some(packet))
+    }
 }
 
 struct Candidate {
@@ -199,6 +225,36 @@ mod tests {
             }
         }
         (rx, pcm, decided)
+    }
+
+    #[test]
+    fn our_own_share_is_heard_as_one_channel() {
+        let mut tx = ShareTransmitter::open().unwrap();
+        let mut rx = decoder(&encoder(SHARE_RATE, 1, 64_000).unwrap().1).unwrap();
+        assert!(tx.packet(&[0; PCM_BYTES]).is_err());
+        let (mut n, mut sent, mut heard) = (0u32, 0, vec![]);
+        for _ in 0..100 {
+            let mut pcm = vec![];
+            for _ in 0..SAMPLES * 2 {
+                let v = (n as f64 / SHARE_RATE as f64 * 440.0 * std::f64::consts::TAU).sin();
+                pcm.extend(((v * 8000.0) as i16).to_le_bytes());
+                n += 1;
+            }
+            let Some(packet) = tx.packet(&pcm).unwrap() else { continue };
+            sent += 1;
+            let frames = units(&packet).unwrap();
+            assert_eq!(frames.len(), 2);
+            for frame in frames {
+                assert_eq!(rx.fill(frame).unwrap(), frame.len());
+                let mut out = [0i16; SAMPLES];
+                rx.decode_frame(&mut out).unwrap();
+                let info = rx.stream_info();
+                assert_eq!((info.sampleRate, info.numChannels, info.frameSize), (48_000, 1, 480));
+                heard.extend(out.iter().flat_map(|s| [*s, *s]).flat_map(|s| s.to_le_bytes()));
+            }
+        }
+        assert!(sent >= 98, "{sent}");
+        assert!(strength(&heard[heard.len() - 48_000 * 4..], 0, 440.0) > 6000.0);
     }
 
     #[test]

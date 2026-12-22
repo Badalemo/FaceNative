@@ -119,6 +119,7 @@ struct Progress {
     screen_out: AtomicU64,
     screen_out_dropped: AtomicU64,
     screen_cfg_logged: AtomicBool,
+    screen_audio_out: AtomicU64,
     errors: AtomicU64,
 }
 
@@ -318,6 +319,9 @@ pub struct MediaBridge {
     video_sender: Mutex<Option<VideoSender>>,
     screen_sender: Mutex<Option<VideoSender>>,
     audio_sender: Mutex<Option<AudioSender>>,
+    screen_audio_sender: Mutex<Option<AudioSender>>,
+    screen_sound: Mutex<Option<OutgoingSound>>,
+    screen_sound_announced: AtomicBool,
     camera_status: Arc<Mutex<FTVideoCameraStatus>>,
     microphone: Mutex<facenative_audio::Transmitter>,
     cached_video_config: Mutex<Option<(Vec<u8>, u16, u16)>>,
@@ -326,6 +330,46 @@ pub struct MediaBridge {
     routes: tokio::sync::Mutex<Routes>,
     progress: Arc<Progress>,
     control_task: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// The sound of our own shared screen, from the first captured packet to the end of the share.
+struct OutgoingSound {
+    encoder: facenative_audio::ShareTransmitter,
+    captured: u32,
+    encoded: u32,
+    sent: u32,
+    bytes: usize,
+    peak: u16,
+}
+
+/// Five seconds of 20 ms packets.
+const SOUND_LOG_PACKETS: u32 = 250;
+
+impl OutgoingSound {
+    fn open() -> Result<Self> {
+        let encoder = facenative_audio::ShareTransmitter::open().map_err(anyhow::Error::msg)?;
+        Ok(Self { encoder, captured: 0, encoded: 0, sent: 0, bytes: 0, peak: 0 })
+    }
+
+    fn encode(&mut self, pcm: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.captured += 1;
+        let samples = pcm.as_chunks::<2>().0.iter();
+        self.peak = samples.map(|s| i16::from_le_bytes(*s).unsigned_abs()).max().unwrap_or(0).max(self.peak);
+        let packet = self.encoder.packet(pcm).map_err(anyhow::Error::msg)?;
+        if let Some(packet) = &packet {
+            self.encoded += 1;
+            self.bytes += packet.len();
+        }
+        Ok(packet)
+    }
+
+    /// Totals, and the loudest sample since the last line. peak=0 means Android gave us silence.
+    fn report(&mut self) -> Option<String> {
+        if self.captured != 1 && self.captured % SOUND_LOG_PACKETS != 0 { return None; }
+        let peak = std::mem::take(&mut self.peak) as u32 * 100 / 32768;
+        Some(format!("captured={} encoded={} sent={} bytes={} peak={peak}%",
+            self.captured, self.encoded, self.sent, self.bytes))
+    }
 }
 
 /// The peer's share sound for one call, with enough logging to see its format in a real call.
@@ -502,6 +546,9 @@ impl MediaBridge {
             video_sender: Mutex::new(None),
             screen_sender: Mutex::new(None),
             audio_sender: Mutex::new(None),
+            screen_audio_sender: Mutex::new(None),
+            screen_sound: Mutex::new(None),
+            screen_sound_announced: AtomicBool::new(false),
             camera_status,
             microphone: Mutex::new(microphone),
             cached_video_config: Mutex::new(None),
@@ -673,6 +720,7 @@ impl MediaBridge {
         let audio = route(2);
         let video = route(1);
         let screen = route(3);
+        let screen_audio = route(4);
         let screen_enabled = self.screen_enabled.load(Ordering::Acquire);
         if changed || current.group(2) != audio {
             *self.audio_sender.lock().unwrap() = None;
@@ -682,6 +730,17 @@ impl MediaBridge {
         }
         if changed || current.group(3) != screen || current.screen_size != screen_size || !screen_enabled {
             *self.screen_sender.lock().unwrap() = None;
+        }
+        if changed || current.group(4) != screen_audio || !screen_enabled {
+            *self.screen_audio_sender.lock().unwrap() = None;
+        }
+        if let Some(ids) = screen_audio {
+            if screen_enabled && self.screen_audio_sender.lock().unwrap().is_none() {
+                let sender = self.session.create_audio_sender(4, ids.first().copied(),
+                    ids.get(1..).unwrap_or_default(), &next.peers).await;
+                info!("Outgoing share sound route ready: {}", sender.is_some());
+                *self.screen_audio_sender.lock().unwrap() = sender;
+            }
         }
         if let Some(ids) = audio {
             if self.audio_sender.lock().unwrap().is_none() {
@@ -850,6 +909,7 @@ impl MediaBridge {
             "audioOut": p.audio_out.load(Ordering::Relaxed),
             "videoOut": p.video_out.load(Ordering::Relaxed),
             "screenOut": p.screen_out.load(Ordering::Relaxed),
+            "screenAudioOut": p.screen_audio_out.load(Ordering::Relaxed),
             "errors": p.errors.load(Ordering::Relaxed),
             "videoLost": p.lost_packets.load(Ordering::Relaxed),
             "videoHeld": p.held_frames.load(Ordering::Relaxed),
@@ -874,14 +934,19 @@ impl MediaBridge {
 
     pub async fn set_screen_enabled(&self, enabled: bool) -> Result<()> {
         self.screen_enabled.store(enabled, Ordering::Release);
-        self.session.set_screen_enabled(enabled).await?;
+        let announced = self.session.set_screen_enabled(enabled).await;
         if enabled {
+            announced?;
             self.refresh_screen().await;
         } else {
             let _routes = self.routes.lock().await;
             *self.screen_sender.lock().unwrap() = None;
+            *self.screen_audio_sender.lock().unwrap() = None;
+            *self.screen_sound.lock().unwrap() = None;
+            self.screen_sound_announced.store(false, Ordering::Release);
             *self.cached_screen_config.lock().unwrap() = None;
             *self.outgoing_flow.lock().unwrap() = ScreenFlow::default();
+            announced?;
         }
         Ok(())
     }
@@ -1033,6 +1098,45 @@ impl MediaBridge {
         Ok(())
     }
 
+    /// One 20 ms packet of our shared screen's sound. True, once a second, while the peer still
+    /// has to be told with `announce_screen_sound`.
+    pub fn push_screen_audio_pcm(&self, data: &[u8], timestamp_ticks: u32) -> Result<bool> {
+        let mut slot = self.screen_sound.lock().unwrap();
+        // Checked under the lock, so a late packet cannot reopen a share that has just ended.
+        if !self.screen_enabled.load(Ordering::Acquire) { return Ok(false); }
+        if slot.is_none() { *slot = Some(OutgoingSound::open()?); }
+        let sound = slot.as_mut().unwrap();
+        if let Some(packet) = sound.encode(data)? {
+            if let Some(sender) = self.screen_audio_sender.lock().unwrap().as_mut() {
+                sender.send_screen_sound(&packet, timestamp_ticks).inspect_err(|_| {
+                    self.progress.errors.fetch_add(1, Ordering::Relaxed);
+                })?;
+                sound.sent += 1;
+                self.progress.screen_audio_out.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if let Some(line) = sound.report() {
+            info!("Outgoing share sound: {line} ts={timestamp_ticks}");
+        }
+        Ok(sound.captured % 50 == 1 && !self.screen_sound_announced.load(Ordering::Acquire))
+    }
+
+    pub async fn announce_screen_sound(&self) -> Result<()> {
+        // The refresh may pick up a route change, whose new senders need keyframes.
+        let (_, video_reset, screen_reset) = self.refresh_routes().await;
+        if video_reset {
+            self.sink.on_media_control(MediaControlEvent::RequestKeyFrame { guid: self.guid.clone() });
+        }
+        if screen_reset {
+            self.sink.on_media_control(MediaControlEvent::RequestScreenKeyFrame { guid: self.guid.clone() });
+        }
+        if self.session.start_screen_sound().await? {
+            self.screen_sound_announced.store(true, Ordering::Release);
+            info!("Outgoing share sound announced");
+        }
+        Ok(())
+    }
+
     pub(crate) fn has_live_peer(&self) -> bool {
         self.peer_active.load(Ordering::Relaxed)
     }
@@ -1044,6 +1148,7 @@ impl MediaBridge {
         *self.video_sender.lock().unwrap() = None;
         *self.screen_sender.lock().unwrap() = None;
         *self.audio_sender.lock().unwrap() = None;
+        *self.screen_audio_sender.lock().unwrap() = None;
     }
 }
 
@@ -1111,6 +1216,22 @@ mod tests {
         r.peers.clear();
         assert_eq!(r.group(2), None);
         assert_eq!(r.group(3), None);
+    }
+
+    #[test]
+    fn share_sound_log_shows_level_and_counts() {
+        let mut sound = OutgoingSound::open().unwrap();
+        let loud: Vec<u8> = (0..960).flat_map(|i| if i % 50 < 25 { 16384i16 } else { -16384 }.to_le_bytes()).collect();
+        assert!(sound.encode(&loud[2..]).is_err());
+        let mut sound = OutgoingSound::open().unwrap();
+        sound.encode(&loud).unwrap();
+        assert!(sound.report().unwrap().starts_with("captured=1 encoded="));
+        for _ in 1..SOUND_LOG_PACKETS {
+            assert!(sound.report().is_none() || sound.captured == 1);
+            sound.encode(&vec![0; loud.len()]).unwrap();
+        }
+        let line = sound.report().unwrap();
+        assert!(line.contains("captured=250") && line.ends_with("peak=0%"), "{line}");
     }
 
     #[test]

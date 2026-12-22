@@ -65,6 +65,8 @@ class ScreenShareEncoder(private val context: Context) {
     @Volatile private var codec: MediaCodec? = null
     private val stopping = AtomicBoolean(false)
     @Volatile private var timeline = VideoTimeline()
+    @Volatile private var callClock = CallClock()
+    private var sound: ScreenSoundCapture? = null
 
     fun start(
         resultCode: Int,
@@ -145,6 +147,8 @@ class ScreenShareEncoder(private val context: Context) {
         virtualDisplay = vd
         Log.i(TAG, "Started screen share capture ${encW}x${encH} @ ${bitrateBps / 1000} kbps, max $MAX_FPS fps")
 
+        sound = ScreenSoundCapture(callClock).also { it.start(mp) }
+
         thread(name = "FaceNative-ScreenEnc") {
             drainLoop(enc, encW, encH, onStopped)
         }
@@ -170,6 +174,7 @@ class ScreenShareEncoder(private val context: Context) {
     /** Call only between calls. A drain thread still finishing keeps the old timeline. */
     internal fun resetTimeline(clock: CallClock) {
         timeline = VideoTimeline(clock)
+        callClock = clock
     }
 
     private fun createHevcEncoder(w: Int, h: Int, bitrate: Int): MediaCodec? {
@@ -264,6 +269,8 @@ class ScreenShareEncoder(private val context: Context) {
     }
 
     private fun releaseResources() {
+        sound?.stop()
+        sound = null
         val oldCodec = codec
         codec = null
         runCatching { virtualDisplay?.release() }

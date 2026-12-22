@@ -69,4 +69,6 @@ object NativeBridge {
         height: Int
     )
     external fun nativeSendAudioPcm(data: ByteArray)
+    /** 20 ms of 48 kHz mono PCM16LE from the shared screen, stamped on the call clock. */
+    external fun nativeSendScreenAudioPcm(data: ByteArray, timestamp: Int)
 }
